@@ -112,7 +112,9 @@ async function enviarGA4(doacao: NonNullable<ReturnType<typeof validarDoacao>>) 
                     {
                         name: "purchase",
                         params: {
-                            transaction_id: doacao.paymentId,
+                            // rastreioId: o mesmo id da doação no site (GTM) e no Meta (event_id).
+                            // O navegador não manda mais purchase da doação; este é o único.
+                            transaction_id: doacao.rastreioId,
                             value: doacao.valor,
                             currency: "BRL",
                             // session_id faz o GA4 atribuir a compra à campanha da visita.
