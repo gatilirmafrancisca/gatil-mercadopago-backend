@@ -4,11 +4,14 @@ import mongoose from "mongoose";
 import Rifa from "../../api/models/Rifa.js";
 import Pedido from "../../api/models/Pedido.js";
 import UtmTag from "../../api/models/UtmTag.js";
+import ConversaoDoacao from "../../api/models/ConversaoDoacao.js";
 import { limparCacheUtm } from "../../api/services/utm.service.js";
 import { turnstileClient } from "../../api/middlewares/turnstile.js";
 import { resetarFakesMercadoPago } from "../support/mercadoPagoFake.js";
 import { PAINEL_URL_TESTE, resetarPainelFake } from "../support/painelFake.js";
 import { resetarEmailFake } from "../support/emailFake.js";
+import { resetarGoogleAdsFake } from "../support/googleAdsFake.js";
+import { limparCacheTokenGoogleAds } from "../../api/googleAds/cliente.js";
 import { tarefasRifa } from "../../api/services/rifa.service.js";
 
 BeforeAll(function () {
@@ -47,12 +50,20 @@ Before(async function (this: any) {
     await Rifa.init();
     await Pedido.init();
     await UtmTag.init();
+    await ConversaoDoacao.init();
     // Cache das tags de UTM é por processo: cada cenário começa do banco.
     limparCacheUtm();
 
     resetarFakesMercadoPago();
     resetarPainelFake();
+    // Depois do painel: o fake do Google Ads embrulha o fetch dele.
+    resetarGoogleAdsFake();
+    limparCacheTokenGoogleAds();
     resetarEmailFake();
+    // Google Ads desligado por padrão; os cenários de conversão offline ligam.
+    for (const chave of Object.keys(process.env)) {
+        if (chave.startsWith("GOOGLE_ADS_")) delete process.env[chave];
+    }
 
     // Cada cenário começa sem a trava de "no máximo a cada 5 minutos" das
     // tarefas da rifa, e sem o modo de Pix de teste ligado.

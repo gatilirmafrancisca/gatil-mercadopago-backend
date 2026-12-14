@@ -7,6 +7,11 @@ import { ConflictError } from "../utils/errors.js";
 import { CAMPANHA_RIFA } from "../types/origem.types.js";
 import { registrarConversaoDoacao } from "./conversao.service.js";
 import { ehEmailValido } from "../utils/rifavalidar.js";
+import { gclidDoMetadata } from "../types/rastreio.types.js";
+import { marcarRetratacaoGoogleAds } from "./googleAdsConversao.service.js";
+
+/** Status do MP que desfazem um pagamento aprovado. */
+const ESTORNOS = new Set(["refunded", "charged_back"]);
 
 
 interface IPayload {
@@ -21,6 +26,8 @@ interface IPayload {
     dataConfirmacao: string;
     emailDoador?: string;
     descricao?: string;
+    /** Clique do Google Ads. Só vai quando existe (ver gclidDoPagamento). */
+    gclid?: string;
 }
 
 export const mapearStatusMP = (statusMP: string): RifaTypes.StatusRifaType => {
@@ -45,11 +52,36 @@ type Pagamento = Awaited<ReturnType<typeof buscarPagamento>>;
  * utm_campaign vinha do link (um link com outra campanha tirava a compra
  * da rifa), então a descrição — o título do bilhete, definido pelo
  * servidor — também identifica a rifa.
+ *
+ * Doação (tipo "DOACAO") nunca é rifa, mesmo vinda de um link com
+ * utm_campaign=RIFA_SOLIDARIA: sem isso, uma doação de qualquer valor
+ * virava um bilhete e contava como receita da rifa.
  */
-export const ehPagamentoRifa = (pagamento: Pagamento): boolean =>
-    pagamento.metadata?.tipo === "RIFA"
-    || pagamento.metadata?.utm_campaign === CAMPANHA_RIFA
-    || pagamento.description === RifaTypes.DESCRICAO_RIFA;
+export const ehPagamentoRifa = (pagamento: Pagamento): boolean => {
+    if (pagamento.metadata?.tipo === "DOACAO") return false;
+    return pagamento.metadata?.tipo === "RIFA"
+        || pagamento.metadata?.utm_campaign === CAMPANHA_RIFA
+        || pagamento.description === RifaTypes.DESCRICAO_RIFA;
+};
+
+/**
+ * Campanha enviada ao painel: a da rifa só para pagamentos da rifa. Uma
+ * doação antiga, criada com utm_campaign=RIFA_SOLIDARIA antes da correção,
+ * vai sem campanha, para não contar como receita da rifa.
+ */
+const campanhaParaOPainel = (pagamento: Pagamento): string => {
+    if (ehPagamentoRifa(pagamento)) return CAMPANHA_RIFA;
+    const campanha = pagamento.metadata?.utm_campaign ?? "";
+    return campanha === CAMPANHA_RIFA ? "" : campanha;
+};
+
+/**
+ * gclid (clique do Google Ads) de um pagamento: só de doação, com aceite de
+ * marketing e no formato esperado. O metadata volta do MP, então é validado
+ * de novo aqui. Nunca vai para o log.
+ */
+export const gclidDoPagamento = (pagamento: Pagamento): string | null =>
+    gclidDoMetadata(pagamento.metadata);
 
 /** Pix de teste de R$ 0,01 (ver criarPixRifa.ts). */
 export const ehPagamentoTeste = (pagamento: Pagamento): boolean =>
@@ -122,7 +154,8 @@ export const processarNotificacaoPagamento = async (body: any): Promise<void> =>
     try {
         // Nunca confiar no corpo do webhook para status/valor — buscar o
         // dado real na API do Mercado Pago.
-        const pagamento = await buscarPagamento(data.id);
+        // O id pode chegar como número no corpo JSON.
+        const pagamento = await buscarPagamento(String(data.id));
 
 
         // CENÁRIO DA RIFA SOLIDÁRIA
@@ -142,6 +175,13 @@ export const processarNotificacaoPagamento = async (body: any): Promise<void> =>
             console.error("[conversao] falha ao reportar doação", data.id, err)
         );
 
+        // Doação estornada ou contestada: a conversão sai do Google Ads.
+        if (pagamento.metadata?.tipo === "DOACAO" && ESTORNOS.has(String(pagamento.status))) {
+            await marcarRetratacaoGoogleAds(String(pagamento.id)).catch((err) =>
+                console.error("[google ads] falha ao marcar retratação", data.id, err?.name ?? "Error")
+            );
+        }
+
         await sincronizarFinanceiroDoPagamento(pagamento);
 
     } catch (err) {
@@ -153,7 +193,9 @@ export const processarNotificacaoPagamento = async (body: any): Promise<void> =>
             return;
         }
 
-        console.error("[webhook mercadopago] falha ao processar", data.id, err);
+        // Só o nome e a mensagem: o erro pode carregar o pagamento inteiro
+        // (dados de quem pagou).
+        console.error("[webhook mercadopago] falha ao processar", data.id, descreverErro(err));
     }
 };
 
@@ -163,6 +205,7 @@ export const processarNotificacaoPagamento = async (body: any): Promise<void> =>
  * pendente, mas que o banco já considera CANCELADO.
  */
 export async function sincronizarFinanceiroDoPagamento(pagamento: Pagamento, status?: RifaTypes.StatusRifaType) {
+    const gclid = gclidDoPagamento(pagamento);
     await sincronizarFinanceiro({
 
         mercadoPagoId: String(pagamento.id),
@@ -174,7 +217,7 @@ export async function sincronizarFinanceiroDoPagamento(pagamento: Pagamento, sta
         utmSource: pagamento.metadata?.utm_source ?? "",
         utmMedium: pagamento.metadata?.utm_medium ?? "",
         // O painel separa a rifa das doações (categoria=DOACAO) por esse campo.
-        utmCampaign: ehPagamentoRifa(pagamento) ? CAMPANHA_RIFA : (pagamento.metadata?.utm_campaign ?? ""),
+        utmCampaign: campanhaParaOPainel(pagamento),
         nomeDoador: pagamento.payer?.first_name ?? "Anônimo",
         // Data do pagamento, não da sincronização: retries do webhook e a
         // consulta do Pix não podem mudar o mês em que a entrada conta.
@@ -185,6 +228,9 @@ export async function sincronizarFinanceiroDoPagamento(pagamento: Pagamento, sta
         ...(pagamento.description
         ? { descricao: `${ehPagamentoTeste(pagamento) ? "[TESTE] " : ""}${pagamento.description}` }
         : {}),
+        // Sem gclid o campo não vai: o painel filtra "veio do Google Ads"
+        // pela existência dele.
+        ...(gclid ? { gclid } : {}),
     });
 }
 
@@ -211,11 +257,17 @@ export async function sincronizarFinanceiro(payload: IPayload) {
   });
 
   if (!response.ok) {
-        const responseBody = await response.text();
-        throw new Error(
-            `[financeiroSync] painel respondeu ${response.status}: ${responseBody}`,
-        );
+        // Só o status: o corpo da resposta pode repetir o que foi enviado
+        // (nome, e-mail, gclid) e esta mensagem vai para o log.
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`[financeiroSync] painel respondeu ${response.status}`);
   }
 
-    console.info("[financeiroSync] transferência sincronizada", payload.mercadoPagoId);
+    console.info("[financeiroSync] transferência sincronizada", payload.mercadoPagoId, { gclid: Boolean(payload.gclid) });
+}
+
+/** Erro resumido para log: nome e mensagem, sem objetos anexados. */
+function descreverErro(err: unknown): string {
+    if (err instanceof Error) return `${err.name}: ${err.message}`;
+    return typeof err;
 }

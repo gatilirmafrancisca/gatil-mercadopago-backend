@@ -3,6 +3,7 @@ import { criarPreferenciaRifa } from "../mercadoPago/criarPreferenciaRifa.js";
 import { chavePixTesteValida, confirmarNumeroRifa, consultarStatusPixRifa, criarPixRifa, executarTarefasNoUso, getAllRifasService, haNumerosDisponiveis, tarefasDaRifa } from "../services/rifa.service.js";
 import * as pedidoService from "../services/pedido.service.js";
 import { ForbiddenError, GoneError } from "../utils/errors.js";
+import { cronAutorizado } from "../utils/segredoCron.js";
 
 /**
  * Fluxo antigo (paga primeiro, escolhe depois): GET /criar-pagamento e
@@ -230,8 +231,7 @@ export const tarefasDiarias = async(req: Request, res: Response, next: NextFunct
 
     try {
 
-        const segredo = process.env.CRON_SECRET;
-        if (!segredo || req.header("authorization") !== `Bearer ${segredo}`) {
+        if (!cronAutorizado(req.header("authorization"))) {
             return res.status(401).json({ message: "Não autorizado." });
         }
 

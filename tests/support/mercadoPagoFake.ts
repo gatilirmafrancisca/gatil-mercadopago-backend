@@ -33,6 +33,8 @@ interface PagamentoFake {
         email_contato?: string;
         pedido_id?: string;
         quantidade?: number;
+        consentimento_marketing?: boolean;
+        gclid?: string | null;
     };
 }
 

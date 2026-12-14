@@ -17,6 +17,7 @@ export interface EnvioPainel {
     metodoPagamento: string;
     tipo: string;
     dataConfirmacao: string;
+    gclid?: string;
 }
 
 const enviosPainel: EnvioPainel[] = [];

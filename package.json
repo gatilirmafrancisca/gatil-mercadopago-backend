@@ -1,6 +1,6 @@
 {
   "name": "rifa-solidaria-backend",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "",
   "main": "api/index.js",
   "author": "daniel-vasconcelos",
@@ -16,6 +16,7 @@
     "recuperar:rifa": "tsx scripts/recuperarPagamentosRifa.ts",
     "reconciliar:rifa": "tsx scripts/reconciliarPendentesRifa.ts",
     "diagnosticar:rifa": "tsx scripts/diagnosticarRifa.ts",
+    "conversoes:google-ads": "tsx scripts/conversoesGoogleAds.ts",
     "test:bdd": "tsx node_modules/@cucumber/cucumber/bin/cucumber-js"
   },
   "dependencies": {
