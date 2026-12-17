@@ -1,60 +1,64 @@
-// Cliente mínimo da API REST do Google Ads para conversões offline (gclid).
-// Sem biblioteca: só fetch nativo, hosts fixos e IDs validados antes de montar
-// a URL. Nada aqui loga tokens, corpos enviados ou corpos de resposta (o
-// Google ecoa o gclid nas mensagens de erro): só códigos de erro.
+// Cliente mínimo da Data Manager API (Google) para conversões offline (gclid).
+// É o caminho que o Google exige para integrações novas desde 15/06/2026, no
+// lugar do uploadClickConversions da Google Ads API.
+// Sem biblioteca: só fetch e node:crypto, hosts fixos e IDs validados. Nada
+// aqui loga credenciais, corpos enviados ou corpos de resposta (o Google ecoa
+// dados do item nas mensagens de erro): só códigos de erro.
+import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 
-const HOST_OAUTH = "https://oauth2.googleapis.com/token";
-const HOST_API = "https://googleads.googleapis.com";
+const URL_TOKEN = "https://oauth2.googleapis.com/token";
+const URL_API = "https://datamanager.googleapis.com/v1";
+const ESCOPO = "https://www.googleapis.com/auth/datamanager";
 const TEMPO_LIMITE_MS = 8_000;
 /** Renova o access token um pouco antes de ele vencer. */
 const MARGEM_TOKEN_MS = 60_000;
 
 export interface ConfigGoogleAds {
-    versao: string;
-    developerToken: string;
-    clientId: string;
-    clientSecret: string;
-    refreshToken: string;
+    contaServicoEmail: string;
+    contaServicoChave: KeyObject;
     customerId: string;
     loginCustomerId?: string;
     conversionActionId: string;
 }
 
-const SO_DIGITOS = (valor: string | undefined) => (valor ?? "").replace(/-/g, "").trim();
-const SEGREDO_VALIDO = (valor: string | undefined): valor is string =>
-    typeof valor === "string" && valor.length > 0 && valor.length <= 512 && !/\s/.test(valor);
+const soDigitos = (valor: string | undefined) => (valor ?? "").replace(/-/g, "").trim();
 
 /**
- * Lê a configuração do ambiente. Devolve null se faltar algo ou se algum ID
- * não tiver o formato esperado: os IDs e a versão entram na URL da API.
+ * private_key do JSON da conta de serviço. Aceita quebras de linha reais ou
+ * "\n" literal (como vem no JSON) e aspas em volta. Devolve null se não for RSA.
+ */
+function lerChavePrivada(valor: string | undefined): KeyObject | null {
+    const pem = (valor ?? "").trim().replace(/^"|"$/g, "").replace(/\\n/g, "\n");
+    if (!pem) return null;
+    try {
+        const chave = createPrivateKey(pem);
+        return chave.asymmetricKeyType === "rsa" ? chave : null;
+    } catch {
+        return null; // o erro original pode citar a chave: não repassar
+    }
+}
+
+/**
+ * Lê a configuração do ambiente. Devolve null se faltar algo ou se algum valor
+ * não tiver o formato esperado.
  */
 export function lerConfigGoogleAds(env: NodeJS.ProcessEnv = process.env): ConfigGoogleAds | null {
-    const versao = (env.GOOGLE_ADS_API_VERSION ?? "").trim();
-    const customerId = SO_DIGITOS(env.GOOGLE_ADS_CUSTOMER_ID);
-    const loginCustomerId = SO_DIGITOS(env.GOOGLE_ADS_LOGIN_CUSTOMER_ID);
-    const conversionActionId = SO_DIGITOS(env.GOOGLE_ADS_CONVERSION_ACTION_ID);
+    const contaServicoEmail = (env.GOOGLE_ADS_SERVICE_ACCOUNT_EMAIL ?? "").trim();
+    const customerId = soDigitos(env.GOOGLE_ADS_CUSTOMER_ID);
+    const loginCustomerId = soDigitos(env.GOOGLE_ADS_LOGIN_CUSTOMER_ID);
+    const conversionActionId = soDigitos(env.GOOGLE_ADS_CONVERSION_ACTION_ID);
 
-    if (!/^v\d{1,3}$/.test(versao)) return null;
+    if (!/^[a-z0-9.-]{1,100}@[a-z0-9.-]{1,100}\.iam\.gserviceaccount\.com$/.test(contaServicoEmail)) return null;
     if (!/^\d{10}$/.test(customerId)) return null;
     if (loginCustomerId && !/^\d{10}$/.test(loginCustomerId)) return null;
     if (!/^\d{1,20}$/.test(conversionActionId)) return null;
 
-    const { GOOGLE_ADS_DEVELOPER_TOKEN, GOOGLE_ADS_CLIENT_ID, GOOGLE_ADS_CLIENT_SECRET, GOOGLE_ADS_REFRESH_TOKEN } = env;
-    if (
-        !SEGREDO_VALIDO(GOOGLE_ADS_DEVELOPER_TOKEN) ||
-        !SEGREDO_VALIDO(GOOGLE_ADS_CLIENT_ID) ||
-        !SEGREDO_VALIDO(GOOGLE_ADS_CLIENT_SECRET) ||
-        !SEGREDO_VALIDO(GOOGLE_ADS_REFRESH_TOKEN)
-    ) {
-        return null;
-    }
+    const contaServicoChave = lerChavePrivada(env.GOOGLE_ADS_SERVICE_ACCOUNT_KEY);
+    if (!contaServicoChave) return null;
 
     return {
-        versao,
-        developerToken: GOOGLE_ADS_DEVELOPER_TOKEN,
-        clientId: GOOGLE_ADS_CLIENT_ID,
-        clientSecret: GOOGLE_ADS_CLIENT_SECRET,
-        refreshToken: GOOGLE_ADS_REFRESH_TOKEN,
+        contaServicoEmail,
+        contaServicoChave,
         customerId,
         ...(loginCustomerId ? { loginCustomerId } : {}),
         conversionActionId,
@@ -62,65 +66,85 @@ export function lerConfigGoogleAds(env: NodeJS.ProcessEnv = process.env): Config
 }
 
 /**
- * Como tratar o resultado de um item:
- * - ok: aceito (ou já existia no Google: o orderId deduplica);
- * - temporario: tentar de novo mais tarde (rede, 5xx, cota, processamento);
- * - configuracao: credencial ou permissão errada; não é culpa do item;
+ * Falha de um item:
+ * - temporario: tentar de novo mais tarde (rede, 5xx, cota, clique recente);
+ * - configuracao: credencial, permissão ou ação de conversão errada; não é culpa do item;
  * - permanente: o item nunca vai ser aceito (gclid inválido, expirado...).
  */
-export type Resultado =
-    | { tipo: "ok" }
-    | { tipo: "temporario" | "configuracao" | "permanente"; codigo: string };
+export type Falha = { tipo: "temporario" | "configuracao" | "permanente"; codigo: string };
+/** Aceito para processamento. O requestId serve para conferir o resultado depois. */
+export type ResultadoEnvio = { tipo: "ok"; requestId?: string } | Falha;
+/** "processando" também cobre a consulta que falhou: ela não diz nada sobre o envio. */
+export type ResultadoConsulta = { tipo: "ok" } | { tipo: "processando" } | Falha;
 
-/** Erro que afeta a chamada inteira (não um item). */
-export class ErroGoogleAds extends Error {
-    constructor(readonly tipo: "temporario" | "configuracao", readonly codigo: string) {
-        super(`Google Ads: ${tipo} (${codigo})`);
+class ErroGoogleAds extends Error {
+    constructor(readonly falha: Falha) {
+        super(`Google Ads: ${falha.tipo} (${falha.codigo})`);
         this.name = "ErroGoogleAds";
     }
 }
 
-// ---------------------------------------------------------------- token ----
-
-const cacheToken: { valor: string | null; venceEm: number } = { valor: null, venceEm: 0 };
-
-/** Só para os testes. */
-export function limparCacheTokenGoogleAds() {
-    cacheToken.valor = null;
-    cacheToken.venceEm = 0;
-}
+/** Códigos em que o Google pode ter recebido o envio, mesmo sem responder. */
+export const SEM_RESPOSTA_DO_GOOGLE = ["TIMEOUT", "REDE"];
 
 async function chamar(url: string, init: RequestInit): Promise<Response> {
     try {
         return await fetch(url, { ...init, signal: AbortSignal.timeout(TEMPO_LIMITE_MS) });
     } catch (err: any) {
-        // Timeout ou rede: nunca repassar o erro original (pode ter a URL e o corpo).
-        throw new ErroGoogleAds("temporario", err?.name === "TimeoutError" ? "TIMEOUT" : "REDE");
+        // Nunca repassar o erro original (pode ter a URL e o corpo).
+        throw new ErroGoogleAds({ tipo: "temporario", codigo: err?.name === "TimeoutError" ? "TIMEOUT" : "REDE" });
     }
 }
 
-async function obterAccessToken(config: ConfigGoogleAds): Promise<string> {
-    if (cacheToken.valor && Date.now() < cacheToken.venceEm - MARGEM_TOKEN_MS) return cacheToken.valor;
+const falhaDe = (err: unknown): Falha =>
+    err instanceof ErroGoogleAds ? err.falha : { tipo: "temporario", codigo: "FALHA_INESPERADA" };
 
-    const resposta = await chamar(HOST_OAUTH, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-            grant_type: "refresh_token",
-            client_id: config.clientId,
-            client_secret: config.clientSecret,
-            refresh_token: config.refreshToken,
-        }),
-    });
+// ---------------------------------------------------------------- token ----
+
+const cacheToken: { valor: string | null; venceEm: number } = { valor: null, venceEm: 0 };
+let pedidoEmAndamento: Promise<string> | null = null;
+
+export function limparCacheTokenGoogleAds() {
+    cacheToken.valor = null;
+    cacheToken.venceEm = 0;
+}
+
+const base64url = (valor: unknown) => Buffer.from(JSON.stringify(valor)).toString("base64url");
+
+function assinarJwt(config: ConfigGoogleAds): string {
+    const iat = Math.floor(Date.now() / 1000);
+    const conteudo = [
+        base64url({ alg: "RS256", typ: "JWT" }),
+        base64url({ iss: config.contaServicoEmail, scope: ESCOPO, aud: URL_TOKEN, iat, exp: iat + 3600 }),
+    ].join(".");
+    return `${conteudo}.${sign("RSA-SHA256", Buffer.from(conteudo), config.contaServicoChave).toString("base64url")}`;
+}
+
+async function pedirAccessToken(config: ConfigGoogleAds): Promise<string> {
+    let resposta: Response;
+    try {
+        resposta = await chamar(URL_TOKEN, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+                grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                assertion: assinarJwt(config),
+            }),
+        });
+    } catch {
+        // Código próprio: aqui a conversão com certeza não chegou ao Google.
+        throw new ErroGoogleAds({ tipo: "temporario", codigo: "OAUTH_SEM_RESPOSTA" });
+    }
 
     if (!resposta.ok) {
-        // 400/401 = refresh token ou cliente OAuth errado; 5xx = Google fora.
-        throw new ErroGoogleAds(resposta.status >= 500 ? "temporario" : "configuracao", `OAUTH_${resposta.status}`);
+        // 400/401 = conta de serviço ou chave errada; 429/5xx = Google fora.
+        const temporario = resposta.status === 429 || resposta.status >= 500;
+        throw new ErroGoogleAds({ tipo: temporario ? "temporario" : "configuracao", codigo: `OAUTH_${resposta.status}` });
     }
 
     const corpo = (await resposta.json().catch(() => null)) as { access_token?: unknown; expires_in?: unknown } | null;
     if (typeof corpo?.access_token !== "string" || !corpo.access_token) {
-        throw new ErroGoogleAds("temporario", "OAUTH_RESPOSTA_INVALIDA");
+        throw new ErroGoogleAds({ tipo: "temporario", codigo: "OAUTH_RESPOSTA_INVALIDA" });
     }
     const segundos = typeof corpo.expires_in === "number" && corpo.expires_in > 0 ? corpo.expires_in : 3600;
     cacheToken.valor = corpo.access_token;
@@ -128,167 +152,134 @@ async function obterAccessToken(config: ConfigGoogleAds): Promise<string> {
     return corpo.access_token;
 }
 
+async function obterAccessToken(config: ConfigGoogleAds): Promise<string> {
+    if (cacheToken.valor && Date.now() < cacheToken.venceEm - MARGEM_TOKEN_MS) return cacheToken.valor;
+    // Envios em paralelo dividem o mesmo pedido de token.
+    pedidoEmAndamento ??= pedirAccessToken(config).finally(() => {
+        pedidoEmAndamento = null;
+    });
+    return pedidoEmAndamento;
+}
+
 // ----------------------------------------------------- classificação ----
 
-// Códigos que significam "já está lá": reenvio do mesmo orderId/retratação.
-const JA_FEITO = new Set([
-    "CLICK_CONVERSION_ALREADY_EXISTS",
-    "DUPLICATE_CLICK_CONVERSION_IN_REQUEST",
-    "CONVERSION_ALREADY_RETRACTED",
-]);
-// Códigos que passam sozinhos com o tempo.
-const TEMPORARIOS = new Set([
-    "TOO_RECENT_CONVERSION_ACTION",
-    "TOO_RECENT_CONVERSION",
-    "CONVERSION_NOT_FOUND", // a conversão ainda está sendo processada antes da retratação
-    "INTERNAL_ERROR",
-    "TRANSIENT_ERROR",
-    "RESOURCE_EXHAUSTED",
-    "RESOURCE_TEMPORARILY_EXHAUSTED",
-]);
-// Famílias de erro que dizem respeito à conta/credencial, não ao item.
-const FAMILIAS_CONFIGURACAO = new Set(["authenticationError", "authorizationError", "headerError", "requestError"]);
-const FAMILIAS_TEMPORARIAS = new Set(["quotaError", "internalError"]);
-
-interface ErroGoogle {
-    errorCode?: Record<string, unknown>;
-    location?: { fieldPathElements?: { fieldName?: string; index?: number }[] };
-}
-
 /** Só letras maiúsculas, dígitos e _: o código nunca carrega dado do item. */
-const limparCodigo = (valor: unknown) => String(valor ?? "").replace(/[^A-Z0-9_]/g, "").slice(0, 80) || "DESCONHECIDO";
+const limparCodigo = (valor: unknown) => String(valor ?? "").replace(/[^A-Z0-9_]/g, "").slice(0, 60);
 
-function classificarErro(erro: ErroGoogle): Resultado {
-    const [familia, valor] = Object.entries(erro.errorCode ?? {})[0] ?? [];
-    const codigo = limparCodigo(valor);
-    if (JA_FEITO.has(codigo)) return { tipo: "ok" };
-    if (TEMPORARIOS.has(codigo) || (familia && FAMILIAS_TEMPORARIAS.has(familia))) return { tipo: "temporario", codigo };
-    if (familia && FAMILIAS_CONFIGURACAO.has(familia)) return { tipo: "configuracao", codigo };
-    return { tipo: "permanente", codigo };
+function classificarHttp(status: number, corpo: any): Falha {
+    if (status === 429 || status >= 500) return { tipo: "temporario", codigo: `HTTP_${status}` };
+
+    const detalhes: any[] = Array.isArray(corpo?.error?.details) ? corpo.error.details : [];
+    const violacoes: any[] = detalhes.flatMap((d) => (Array.isArray(d?.fieldViolations) ? d.fieldViolations : []));
+    const motivo = violacoes[0]?.reason ?? detalhes.find((d) => d?.reason)?.reason ?? corpo?.error?.status;
+    const codigo = limparCodigo(motivo) || `HTTP_${status}`;
+
+    // Só o identificador do clique vem de fora. Qualquer outro campo recusado é
+    // erro nosso ou de configuração: a doação espera a correção, sem se perder.
+    const soDoClique =
+        status === 400 && violacoes.length > 0 && violacoes.every((v) => /^events\b.*ad_?identifiers/i.test(String(v?.field)));
+    return { tipo: soDoClique ? "permanente" : "configuracao", codigo };
 }
 
-function errosDoCorpo(corpo: any): ErroGoogle[] {
-    const detalhes = corpo?.details ?? corpo?.error?.details;
-    if (!Array.isArray(detalhes)) return [];
-    return detalhes.flatMap((d: any) => (Array.isArray(d?.errors) ? d.errors : []));
-}
-
-/** Índice do item que falhou, pelo caminho do campo (conversions[i] / conversionAdjustments[i]). */
-function indiceDoErro(erro: ErroGoogle, campo: string): number | null {
-    const elemento = erro.location?.fieldPathElements?.find((e) => e.fieldName === campo);
-    return typeof elemento?.index === "number" ? elemento.index : null;
-}
-
-async function enviar(
-    config: ConfigGoogleAds,
-    metodo: "uploadClickConversions" | "uploadConversionAdjustments",
-    campoResposta: "conversions" | "conversion_adjustments",
-    corpo: Record<string, unknown>,
-    total: number,
-): Promise<Resultado[]> {
-    const token = await obterAccessToken(config);
-    const resposta = await chamar(`${HOST_API}/${config.versao}/customers/${config.customerId}:${metodo}`, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-            "developer-token": config.developerToken,
-            ...(config.loginCustomerId ? { "login-customer-id": config.loginCustomerId } : {}),
-        },
-        body: JSON.stringify(corpo),
-    });
-
-    const json = await resposta.json().catch(() => null);
-
-    if (!resposta.ok) {
-        if (resposta.status === 401) cacheToken.valor = null;
-        const primeiro = errosDoCorpo(json)[0];
-        const classificado = primeiro ? classificarErro(primeiro) : null;
-        if (resposta.status === 429 || resposta.status >= 500) throw new ErroGoogleAds("temporario", `HTTP_${resposta.status}`);
-        // 400/401/403 da chamada inteira (credencial, permissão, ação de conversão
-        // inexistente): problema de configuração, não dos itens.
-        throw new ErroGoogleAds("configuracao", classificado && classificado.tipo !== "ok" ? classificado.codigo : `HTTP_${resposta.status}`);
-    }
-
-    // partialFailure: a chamada passa, e cada item com erro aparece com o índice.
-    const resultados: Resultado[] = Array.from({ length: total }, () => ({ tipo: "ok" }) as Resultado);
-    const campoCamel = campoResposta === "conversions" ? "conversions" : "conversionAdjustments";
-    for (const erro of errosDoCorpo(json?.partialFailureError)) {
-        const indice = indiceDoErro(erro, campoCamel) ?? indiceDoErro(erro, campoResposta);
-        if (indice === null || indice < 0 || indice >= total) continue;
-        resultados[indice] = classificarErro(erro);
-    }
-    return resultados;
-}
+// Motivos do requestStatus:retrieve, sem o prefixo PROCESSING_ERROR_REASON_.
+const JA_REGISTRADO = new Set(["DUPLICATE_GCLID", "DUPLICATE_TRANSACTION_ID"]);
+const PASSA_COM_O_TEMPO = new Set(["TOO_RECENT_CLICK", "DESTINATION_TOO_RECENTLY_CREATED", "INTERNAL_ERROR"]);
 
 // ------------------------------------------------------------ chamadas ----
 
+async function requisitar(config: ConfigGoogleAds, caminho: string, corpo?: unknown): Promise<any> {
+    const token = await obterAccessToken(config);
+    const resposta = await chamar(`${URL_API}/${caminho}`, {
+        method: corpo ? "POST" : "GET",
+        headers: { Authorization: `Bearer ${token}`, ...(corpo ? { "Content-Type": "application/json" } : {}) },
+        ...(corpo ? { body: JSON.stringify(corpo) } : {}),
+    });
+    const json = await resposta.json().catch(() => null);
+    if (!resposta.ok) {
+        if (resposta.status === 401) limparCacheTokenGoogleAds();
+        throw new ErroGoogleAds(classificarHttp(resposta.status, json));
+    }
+    return json;
+}
+
 const BRT_MS = 3 * 60 * 60_000;
 
-/** "2026-12-08 14:03:00-03:00": formato exigido pelo Google Ads, no horário de Brasília. */
+/** "2026-12-08T14:03:00-03:00" (RFC 3339), no horário de Brasília. */
 export function dataHoraGoogleAds(data: Date): string {
-    const brt = new Date(data.getTime() - BRT_MS).toISOString(); // Brasil sem horário de verão desde 2019
-    return `${brt.slice(0, 10)} ${brt.slice(11, 19)}-03:00`;
+    // Brasil sem horário de verão desde 2019.
+    return `${new Date(data.getTime() - BRT_MS).toISOString().slice(0, 19)}-03:00`;
 }
 
 export interface ConversaoParaEnviar {
     gclid: string;
+    /** 0 zera o valor de uma conversão já enviada (estorno). */
     valor: number;
     aprovadoEm: Date;
-    /** paymentId do Mercado Pago: o Google descarta o mesmo orderId repetido. */
-    orderId: string;
+    /** paymentId do Mercado Pago: o Google não conta duas vezes o mesmo ID. */
+    transactionId: string;
 }
 
-const acaoDeConversao = (config: ConfigGoogleAds) =>
-    `customers/${config.customerId}/conversionActions/${config.conversionActionId}`;
-
-export function enviarConversoes(
+/**
+ * Envia uma conversão. É uma por requisição de propósito: nesta API um item
+ * inválido derruba a requisição inteira. Reenviar o mesmo transactionId não
+ * duplica: o Google trata como ajuste de valor da conversão existente.
+ * Nunca lança erro.
+ */
+export async function enviarConversao(
     config: ConfigGoogleAds,
-    itens: ConversaoParaEnviar[],
+    item: ConversaoParaEnviar,
     { somenteValidar }: { somenteValidar: boolean },
-): Promise<Resultado[]> {
-    return enviar(
-        config,
-        "uploadClickConversions",
-        "conversions",
-        {
-            conversions: itens.map((item) => ({
-                gclid: item.gclid,
-                conversionAction: acaoDeConversao(config),
-                conversionDateTime: dataHoraGoogleAds(item.aprovadoEm),
-                conversionValue: Math.round(item.valor * 100) / 100,
-                currencyCode: "BRL",
-                orderId: item.orderId,
-                // Só chega aqui o que teve aceite de marketing no site.
-                consent: { adUserData: "GRANTED" },
-            })),
-            partialFailure: true,
+): Promise<ResultadoEnvio> {
+    try {
+        const json = await requisitar(config, "events:ingest", {
+            destinations: [
+                {
+                    operatingAccount: { accountType: "GOOGLE_ADS", accountId: config.customerId },
+                    ...(config.loginCustomerId
+                        ? { loginAccount: { accountType: "GOOGLE_ADS", accountId: config.loginCustomerId } }
+                        : {}),
+                    productDestinationId: config.conversionActionId,
+                },
+            ],
+            // Só chega aqui o que teve aceite de marketing no site.
+            consent: { adUserData: "CONSENT_GRANTED" },
+            events: [
+                {
+                    adIdentifiers: { gclid: item.gclid },
+                    conversionValue: Math.round(item.valor * 100) / 100,
+                    currency: "BRL",
+                    eventTimestamp: dataHoraGoogleAds(item.aprovadoEm),
+                    transactionId: item.transactionId,
+                    eventSource: "WEB",
+                },
+            ],
             validateOnly: somenteValidar,
-        },
-        itens.length,
-    );
+        });
+        return typeof json?.requestId === "string" && json.requestId ? { tipo: "ok", requestId: json.requestId } : { tipo: "ok" };
+    } catch (err) {
+        return falhaDe(err);
+    }
 }
 
-export function retratarConversoes(
-    config: ConfigGoogleAds,
-    itens: { orderId: string }[],
-    { somenteValidar }: { somenteValidar: boolean },
-): Promise<Resultado[]> {
-    const agora = dataHoraGoogleAds(new Date());
-    return enviar(
-        config,
-        "uploadConversionAdjustments",
-        "conversion_adjustments",
-        {
-            conversionAdjustments: itens.map((item) => ({
-                conversionAction: acaoDeConversao(config),
-                adjustmentType: "RETRACTION",
-                adjustmentDateTime: agora,
-                orderId: item.orderId,
-            })),
-            partialFailure: true,
-            validateOnly: somenteValidar,
-        },
-        itens.length,
-    );
+/** Resultado de um envio aceito (o Google leva de 30 min a 24 h). Nunca lança erro. */
+export async function consultarEnvio(config: ConfigGoogleAds, requestId: string): Promise<ResultadoConsulta> {
+    let json: any;
+    try {
+        json = await requisitar(config, `requestStatus:retrieve?requestId=${encodeURIComponent(requestId)}`);
+    } catch (err) {
+        console.warn("[google ads] falha ao consultar um envio", { codigo: falhaDe(err).codigo });
+        return { tipo: "processando" };
+    }
+
+    const destino = json?.requestStatusPerDestination?.[0];
+    if (destino?.requestStatus === "SUCCESS") return { tipo: "ok" };
+    if (destino?.requestStatus !== "FAILED" && destino?.requestStatus !== "PARTIAL_SUCCESS") return { tipo: "processando" };
+
+    // errorInfo traz uma lista de { recordCount, reason }; aqui há um registro só.
+    const erros = Object.values(destino.errorInfo ?? {}).flat() as { reason?: unknown }[];
+    const motivo = String(erros.find((e) => e?.reason)?.reason ?? "").replace(/^PROCESSING_ERROR_(REASON_)?/, "");
+    const codigo = limparCodigo(motivo);
+    if (JA_REGISTRADO.has(codigo)) return { tipo: "ok" };
+    if (!codigo || PASSA_COM_O_TEMPO.has(codigo)) return { tipo: "temporario", codigo: codigo || "SEM_MOTIVO" };
+    return { tipo: "permanente", codigo };
 }

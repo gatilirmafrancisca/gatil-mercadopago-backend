@@ -9,12 +9,19 @@ import { GCLID_REGEX } from "../types/rastreio.types.js";
 export const STATUS_GOOGLE_ADS = [
     "NAO_APLICAVEL",        // sem gclid, sem aceite de marketing ou abaixo do valor mínimo
     "PENDENTE",             // falta enviar (ou reenviar depois de uma falha temporária)
-    "ENVIADO",              // o Google Ads aceitou a conversão
+    "ENVIADO",              // o Google recebeu a conversão (resultado em "confirmacao")
     "DESCARTADO",           // erro permanente, estornado antes do envio ou tentativas esgotadas
-    "RETRATACAO_PENDENTE",  // estornado depois do envio: falta retirar a conversão
-    "RETRATADO",            // conversão retirada do Google Ads
+    "RETRATACAO_PENDENTE",  // estornado depois do envio: falta zerar o valor
+    "RETRATADO",            // valor zerado no Google Ads (continua na contagem)
 ] as const;
 export type StatusGoogleAds = (typeof STATUS_GOOGLE_ADS)[number];
+
+/**
+ * O Google processa o envio depois de aceitá-lo, e só então recusa um gclid
+ * inválido. O cron consulta o resultado até ter resposta (ou 72 h).
+ */
+export const CONFIRMACOES_GOOGLE_ADS = ["AGUARDANDO", "CONFIRMADO", "SEM_RESPOSTA"] as const;
+export type ConfirmacaoGoogleAds = (typeof CONFIRMACOES_GOOGLE_ADS)[number];
 
 export interface IGoogleAdsEnvio {
     status: StatusGoogleAds;
@@ -23,7 +30,12 @@ export interface IGoogleAdsEnvio {
     /** Trava curta para que webhook, cron e script não enviem o mesmo item juntos. */
     travadoAte?: Date;
     enviadoEm?: Date;
-    /** Só o código do erro do Google (ex.: GCLID_NOT_FOUND), nunca a mensagem. */
+    /** Identifica o último envio na consulta de resultado do Google. */
+    requestId?: string;
+    confirmacao?: ConfirmacaoGoogleAds;
+    /** Quando consultar o resultado (só com confirmacao AGUARDANDO). */
+    conferirEm?: Date;
+    /** Só o código do erro do Google (ex.: INVALID_GCLID), nunca a mensagem. */
     ultimoErro?: string;
 }
 
@@ -55,6 +67,9 @@ const GoogleAdsEnvioSchema = new mongoose.Schema<IGoogleAdsEnvio>(
         proximaTentativa: { type: Date },
         travadoAte: { type: Date },
         enviadoEm: { type: Date },
+        requestId: { type: String, maxlength: 200 },
+        confirmacao: { type: String, enum: CONFIRMACOES_GOOGLE_ADS },
+        conferirEm: { type: Date },
         ultimoErro: { type: String, maxlength: 80 },
     },
     { _id: false },
@@ -76,6 +91,8 @@ const ConversaoDoacaoSchema: Schema<IConversaoDoacao> = new mongoose.Schema(
 
 // Varredura do cron: o que está na fila e já pode ser tentado.
 ConversaoDoacaoSchema.index({ "googleAds.status": 1, "googleAds.proximaTentativa": 1 });
+// E o que já foi enviado e falta conferir.
+ConversaoDoacaoSchema.index({ "googleAds.confirmacao": 1, "googleAds.conferirEm": 1 });
 
 const ConversaoDoacao: Model<IConversaoDoacao> = model("ConversaoDoacao", ConversaoDoacaoSchema);
 export default ConversaoDoacao;

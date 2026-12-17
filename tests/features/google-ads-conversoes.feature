@@ -6,7 +6,7 @@ Funcionalidade: Doações aprovadas viram conversões offline no Google Ads (gcl
     E que existe uma doação aprovada "910001" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
     Quando o backend recebe uma notificação de webhook para "910001" com assinatura válida
     Então o status no Google Ads da doação "910001" deve ser "ENVIADO"
-    E a conversão da doação "910001" enviada ao Google Ads deve ter o gclid "Cj0KCQiA_gads-teste_123", valor 50 e o horário "2026-12-08 14:03:00-03:00"
+    E a conversão da doação "910001" enviada ao Google Ads deve ter o gclid "Cj0KCQiA_gads-teste_123", valor 50 e o horário "2026-12-08T14:03:00-03:00"
     E nenhum log deve conter credenciais do Google Ads nem o gclid "Cj0KCQiA_gads-teste_123"
 
   Esquema do Cenário: Sem gclid válido, sem aceite ou abaixo do mínimo, nada vai ao Google Ads
@@ -59,22 +59,111 @@ Funcionalidade: Doações aprovadas viram conversões offline no Google Ads (gcl
       | 910008 | erro 500                               |
       | 910009 | erro 429                               |
       | 910010 | timeout                                |
-      | 910011 | falha parcial quotaError/RESOURCE_EXHAUSTED |
 
   Cenário: Erro permanente do Google descarta a conversão com o código do erro
     Dado que a integração com o Google Ads está ligada
-    E o Google Ads vai responder "falha parcial conversionUploadError/EXPIRED_GCLID"
+    E o Google Ads vai responder "recusa events.events[0].ad_identifiers.gclid INVALID_FORMAT"
     E que existe uma doação aprovada "910012" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
     Quando o backend recebe uma notificação de webhook para "910012" com assinatura válida
-    Então o status no Google Ads da doação "910012" deve ser "DESCARTADO" com o erro "EXPIRED_GCLID"
+    Então o status no Google Ads da doação "910012" deve ser "DESCARTADO" com o erro "INVALID_FORMAT"
     E nenhum log deve conter credenciais do Google Ads nem o gclid "Cj0KCQiA_gads-teste_123"
 
-  Cenário: Conversão que já existe no Google conta como enviada
+  Cenário: Campo recusado que não é o clique espera a correção, sem perder a doação
     Dado que a integração com o Google Ads está ligada
-    E o Google Ads vai responder "falha parcial conversionUploadError/CLICK_CONVERSION_ALREADY_EXISTS"
+    E o Google Ads vai responder "recusa destinations[0].product_destination_id INVALID_DESTINATION"
     E que existe uma doação aprovada "910013" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
     Quando o backend recebe uma notificação de webhook para "910013" com assinatura válida
-    Então o status no Google Ads da doação "910013" deve ser "ENVIADO"
+    Então o status no Google Ads da doação "910013" deve ser "PENDENTE" com o erro "INVALID_DESTINATION"
+    E a doação "910013" deve ter uma nova tentativa agendada no Google Ads
+
+  Cenário: Uma doação recusada não impede o envio das outras
+    Dado que a integração com o Google Ads está desligada
+    E que existe uma doação aprovada "910030" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    E que existe uma doação aprovada "910031" de 70, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910030" com assinatura válida
+    Então o status no Google Ads da doação "910030" deve ser "PENDENTE"
+    Quando o backend recebe uma notificação de webhook para "910031" com assinatura válida
+    Então o status no Google Ads da doação "910031" deve ser "PENDENTE"
+    Dado que a integração com o Google Ads está ligada
+    E o Google Ads vai responder "recusa events.events[0].ad_identifiers.gclid INVALID_FORMAT"
+    Quando o cron do Google Ads é chamado
+    Então a resposta do cron do Google Ads deve ter "enviados" igual a 1
+    E a resposta do cron do Google Ads deve ter "descartados" igual a 1
+
+  Cenário: O envio aceito é confirmado depois que o Google processa
+    Dado que a integração com o Google Ads está ligada
+    E que existe uma doação aprovada "910032" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910032" com assinatura válida
+    Então a confirmação do Google Ads da doação "910032" deve ser "AGUARDANDO"
+    Dado o Google Ads vai processar o próximo envio como "SUCCESS"
+    E o Google Ads já teve tempo de processar os envios
+    Quando o cron do Google Ads é chamado
+    Então a resposta do cron do Google Ads deve ter "confirmados" igual a 1
+    E a confirmação do Google Ads da doação "910032" deve ser "CONFIRMADO"
+    E o Google Ads deve ter recebido 1 conversão da doação "910032"
+
+  Cenário: Antes de 30 minutos o resultado não é consultado
+    Dado que a integração com o Google Ads está ligada
+    E que existe uma doação aprovada "910033" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910033" com assinatura válida
+    Então o status no Google Ads da doação "910033" deve ser "ENVIADO"
+    Quando o cron do Google Ads é chamado
+    Então a resposta do cron do Google Ads deve ter "confirmados" igual a 0
+    E a confirmação do Google Ads da doação "910033" deve ser "AGUARDANDO"
+
+  Cenário: gclid recusado no processamento descarta a conversão
+    Dado que a integração com o Google Ads está ligada
+    E que existe uma doação aprovada "910034" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910034" com assinatura válida
+    Então o status no Google Ads da doação "910034" deve ser "ENVIADO"
+    Dado o Google Ads vai processar o próximo envio como "INVALID_GCLID"
+    E o Google Ads já teve tempo de processar os envios
+    Quando o cron do Google Ads é chamado
+    Então o status no Google Ads da doação "910034" deve ser "DESCARTADO" com o erro "INVALID_GCLID"
+    E a resposta do cron do Google Ads deve ter "recusados" igual a 1
+
+  Cenário: Conversão que já existe no Google conta como confirmada
+    Dado que a integração com o Google Ads está ligada
+    E que existe uma doação aprovada "910035" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910035" com assinatura válida
+    Então o status no Google Ads da doação "910035" deve ser "ENVIADO"
+    Dado o Google Ads vai processar o próximo envio como "DUPLICATE_TRANSACTION_ID"
+    E o Google Ads já teve tempo de processar os envios
+    Quando o cron do Google Ads é chamado
+    Então a confirmação do Google Ads da doação "910035" deve ser "CONFIRMADO"
+
+  Cenário: Clique recente demais volta para a fila e é reenviado
+    Dado que a integração com o Google Ads está ligada
+    E que existe uma doação aprovada "910036" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910036" com assinatura válida
+    Então o status no Google Ads da doação "910036" deve ser "ENVIADO"
+    Dado o Google Ads vai processar o próximo envio como "TOO_RECENT_CLICK"
+    E o Google Ads já teve tempo de processar os envios
+    Quando o cron do Google Ads é chamado
+    Então o status no Google Ads da doação "910036" deve ser "PENDENTE" com o erro "TOO_RECENT_CLICK"
+    E a doação "910036" deve ter uma nova tentativa agendada no Google Ads
+    Dado o tempo de espera do Google Ads passou
+    Quando o cron do Google Ads é chamado
+    Então o status no Google Ads da doação "910036" deve ser "ENVIADO"
+    E o Google Ads deve ter recebido 2 conversões da doação "910036"
+
+  Esquema do Cenário: Sem resultado do Google, a consulta se repete por 72 horas e nunca reenvia
+    Dado que a integração com o Google Ads está ligada
+    E que existe uma doação aprovada "<id>" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "<id>" com assinatura válida
+    Então o status no Google Ads da doação "<id>" deve ser "ENVIADO"
+    Dado o Google Ads vai processar o próximo envio como "<resultado>"
+    E a doação "<id>" foi enviada ao Google Ads há <horas> horas
+    Quando o cron do Google Ads é chamado
+    Então a confirmação do Google Ads da doação "<id>" deve ser "<confirmacao>"
+    E o status no Google Ads da doação "<id>" deve ser "ENVIADO"
+    E o Google Ads deve ter recebido 1 conversão da doação "<id>"
+
+    Exemplos:
+      | id     | resultado  | horas | confirmacao  |
+      | 910037 | PROCESSING | 10    | AGUARDANDO   |
+      | 910038 | erro 500   | 10    | AGUARDANDO   |
+      | 910039 | PROCESSING | 80    | SEM_RESPOSTA |
 
   Cenário: Depois de 6 falhas temporárias a conversão é descartada
     Dado que a integração com o Google Ads está ligada
@@ -112,6 +201,20 @@ Funcionalidade: Doações aprovadas viram conversões offline no Google Ads (gcl
     Então o status no Google Ads da doação "910017" deve ser "PENDENTE"
     E o Google Ads não deve ter recebido nenhuma chamada
 
+  Cenário: Chave privada inválida não chama o Google
+    Dado que a integração com o Google Ads está ligada com a chave privada "cortada"
+    E que existe uma doação aprovada "910044" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910044" com assinatura válida
+    Então o status no Google Ads da doação "910044" deve ser "PENDENTE"
+    E o Google Ads não deve ter recebido nenhuma chamada
+    E nenhum log deve conter credenciais do Google Ads nem o gclid "Cj0KCQiA_gads-teste_123"
+
+  Cenário: Chave privada copiada do JSON, com aspas e \n, funciona
+    Dado que a integração com o Google Ads está ligada com a chave privada "como no JSON"
+    E que existe uma doação aprovada "910045" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910045" com assinatura válida
+    Então o status no Google Ads da doação "910045" deve ser "ENVIADO"
+
   Cenário: Modo só validação não registra a conversão
     Dado que a integração com o Google Ads está ligada só para validar
     E que existe uma doação aprovada "910018" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
@@ -119,15 +222,80 @@ Funcionalidade: Doações aprovadas viram conversões offline no Google Ads (gcl
     Então a última chamada ao Google Ads deve ser só de validação
     E o status no Google Ads da doação "910018" deve ser "PENDENTE"
 
-  Cenário: Doação estornada depois do envio é retirada do Google Ads
+  Cenário: Doação estornada depois de confirmada tem o valor zerado no Google Ads
     Dado que a integração com o Google Ads está ligada
     E que existe uma doação aprovada "910019" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
     Quando o backend recebe uma notificação de webhook para "910019" com assinatura válida
     Então o status no Google Ads da doação "910019" deve ser "ENVIADO"
+    Dado o Google Ads vai processar o próximo envio como "SUCCESS"
+    E o Google Ads já teve tempo de processar os envios
+    Quando o cron do Google Ads é chamado
+    Então a confirmação do Google Ads da doação "910019" deve ser "CONFIRMADO"
     Quando o pagamento "910019" é estornado no Mercado Pago
     E o backend recebe uma segunda notificação de webhook para "910019" com assinatura válida
     Então o status no Google Ads da doação "910019" deve ser "RETRATADO"
-    E o Google Ads deve ter recebido 1 retratação da doação "910019"
+    E o valor da doação "910019" deve ter sido zerado 1 vez no Google Ads
+    Quando o backend recebe uma segunda notificação de webhook para "910019" com assinatura válida
+    E o cron do Google Ads é chamado
+    Então o valor da doação "910019" deve ter sido zerado 1 vez no Google Ads
+
+  Cenário: Estorno durante o processamento espera a confirmação para zerar o valor
+    Dado que a integração com o Google Ads está ligada
+    E que existe uma doação aprovada "910040" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910040" com assinatura válida
+    Então o status no Google Ads da doação "910040" deve ser "ENVIADO"
+    Quando o pagamento "910040" é estornado no Mercado Pago
+    E o backend recebe uma segunda notificação de webhook para "910040" com assinatura válida
+    Então o status no Google Ads da doação "910040" deve ser "RETRATACAO_PENDENTE"
+    Quando o cron do Google Ads é chamado
+    Então o valor da doação "910040" deve ter sido zerado 0 vezes no Google Ads
+    Dado o Google Ads vai processar o próximo envio como "SUCCESS"
+    E o Google Ads já teve tempo de processar os envios
+    Quando o cron do Google Ads é chamado
+    Então o status no Google Ads da doação "910040" deve ser "RETRATADO"
+    E o valor da doação "910040" deve ter sido zerado 1 vez no Google Ads
+
+  Cenário: Estorno de uma conversão que o Google recusou não envia nada
+    Dado que a integração com o Google Ads está ligada
+    E que existe uma doação aprovada "910041" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910041" com assinatura válida
+    Então o status no Google Ads da doação "910041" deve ser "ENVIADO"
+    Quando o pagamento "910041" é estornado no Mercado Pago
+    E o backend recebe uma segunda notificação de webhook para "910041" com assinatura válida
+    Então o status no Google Ads da doação "910041" deve ser "RETRATACAO_PENDENTE"
+    Dado o Google Ads vai processar o próximo envio como "INVALID_GCLID"
+    E o Google Ads já teve tempo de processar os envios
+    Quando o cron do Google Ads é chamado
+    Então o status no Google Ads da doação "910041" deve ser "DESCARTADO" com o erro "INVALID_GCLID"
+    E o valor da doação "910041" deve ter sido zerado 0 vezes no Google Ads
+
+  Cenário: Estorno depois de um envio sem resposta também zera o valor
+    Dado que a integração com o Google Ads está ligada
+    E o Google Ads vai responder "timeout"
+    E que existe uma doação aprovada "910042" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910042" com assinatura válida
+    Então o status no Google Ads da doação "910042" deve ser "PENDENTE" com o erro "TIMEOUT"
+    Quando o pagamento "910042" é estornado no Mercado Pago
+    E o backend recebe uma segunda notificação de webhook para "910042" com assinatura válida
+    Então o status no Google Ads da doação "910042" deve ser "RETRATACAO_PENDENTE"
+    Dado o tempo de espera do Google Ads passou
+    Quando o cron do Google Ads é chamado
+    Então o status no Google Ads da doação "910042" deve ser "RETRATADO"
+    E o valor da doação "910042" deve ter sido zerado 1 vez no Google Ads
+
+  Cenário: Estorno sem gclid guardado deixa a conversão marcada como não ajustada
+    Dado que a integração com o Google Ads está ligada
+    E que existe uma doação aprovada "910043" de 50, aprovada em "2026-12-08T17:03:00.000Z", com metadata {"consentimento_marketing": true, "gclid": "Cj0KCQiA_gads-teste_123"}
+    Quando o backend recebe uma notificação de webhook para "910043" com assinatura válida
+    Então o status no Google Ads da doação "910043" deve ser "ENVIADO"
+    Dado o Google Ads vai processar o próximo envio como "SUCCESS"
+    E o Google Ads já teve tempo de processar os envios
+    Quando o cron do Google Ads é chamado
+    Então a confirmação do Google Ads da doação "910043" deve ser "CONFIRMADO"
+    Dado o gclid da doação "910043" já foi apagado
+    Quando o pagamento "910043" é estornado no Mercado Pago
+    E o backend recebe uma segunda notificação de webhook para "910043" com assinatura válida
+    Então o status no Google Ads da doação "910043" deve ser "ENVIADO" com o erro "AJUSTE_SEM_GCLID_OU_DATA"
 
   Cenário: Doação estornada antes do envio nunca chega ao Google Ads
     Dado que a integração com o Google Ads está desligada

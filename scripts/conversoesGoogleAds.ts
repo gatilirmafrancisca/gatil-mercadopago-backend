@@ -1,7 +1,8 @@
 // scripts/conversoesGoogleAds.ts
 //
 // Envia ao Google Ads as conversões de doação que estão na fila (as mesmas que
-// o Cron da Vercel envia 1×/dia em /api/conversoes/google-ads/processar).
+// o Cron da Vercel envia 1×/dia em /api/conversoes/google-ads/processar) e
+// confere o resultado dos envios anteriores.
 // Imprime só contagens e códigos de erro: nunca gclid nem credenciais.
 //
 // Uso:
@@ -14,10 +15,10 @@
 import "dotenv/config";
 import mongoose from "mongoose";
 import {
-    contarPorStatusGoogleAds,
     googleAdsAtivo,
     processarPendentesGoogleAds,
     reabrirDescartadosGoogleAds,
+    resumirFilaGoogleAds,
 } from "../api/services/googleAdsConversao.service.js";
 
 const args = process.argv.slice(2);
@@ -39,7 +40,7 @@ async function main() {
 
     await mongoose.connect(mongoUri, { dbName });
 
-    console.log("Fila antes:", await contarPorStatusGoogleAds());
+    console.log("Fila antes:", await resumirFilaGoogleAds());
     if (flag("--so-resumo")) return;
 
     if (flag("--reprocessar-descartados")) {
@@ -53,7 +54,7 @@ async function main() {
 
     const resumo = await processarPendentesGoogleAds({ limite });
     console.log("Resultado:", resumo);
-    console.log("Fila depois:", await contarPorStatusGoogleAds());
+    console.log("Fila depois:", await resumirFilaGoogleAds());
 }
 
 main()

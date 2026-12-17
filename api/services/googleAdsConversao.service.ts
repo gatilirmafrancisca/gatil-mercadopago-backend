@@ -1,25 +1,33 @@
 // Fila de conversões offline do Google Ads: cada ConversaoDoacao com gclid é
-// um item. O webhook tenta na hora (tentarEnviarGoogleAds), o cron diário e o
-// script reprocessam o que ficou (processarPendentesGoogleAds). O orderId
-// (= paymentId) faz o Google descartar reenvios, então tentar de novo é seguro.
+// um item. O webhook tenta na hora (tentarEnviarGoogleAds); o cron diário e o
+// script reprocessam o que ficou e conferem o resultado dos envios
+// (processarPendentesGoogleAds). O transactionId (= paymentId) impede contagem
+// dupla no Google, então tentar de novo é seguro.
 import ConversaoDoacao, { type IConversaoDoacao, type StatusGoogleAds } from "../models/ConversaoDoacao.js";
 import {
-    ErroGoogleAds,
-    enviarConversoes,
+    SEM_RESPOSTA_DO_GOOGLE,
+    consultarEnvio,
+    enviarConversao,
     lerConfigGoogleAds,
-    retratarConversoes,
     type ConfigGoogleAds,
-    type Resultado,
+    type ResultadoConsulta,
+    type ResultadoEnvio,
 } from "../googleAds/cliente.js";
 
 const MINUTO = 60_000;
+const HORA = 60 * MINUTO;
 /** Espera depois da 1ª, 2ª... falha temporária. Na 6ª, desiste. */
 const ESPERAS_MIN = [15, 60, 6 * 60, 24 * 60, 72 * 60];
 export const MAX_TENTATIVAS_GOOGLE_ADS = ESPERAS_MIN.length + 1;
 /** Credencial ou permissão errada: espera alguém corrigir, sem gastar tentativas. */
-const ESPERA_CONFIGURACAO_MS = 6 * 60 * MINUTO;
+const ESPERA_CONFIGURACAO_MS = 6 * HORA;
 const TRAVA_MS = 2 * MINUTO;
-const TAMANHO_LOTE = 50;
+/** Chamadas ao mesmo tempo (o Google aceita até 10 por projeto). */
+const EM_PARALELO = 5;
+/** O Google pede 30 min antes da primeira consulta e pode levar até 24 h. */
+const CONFERIR_APOS_MS = 30 * MINUTO;
+const PROCESSAMENTO_MAXIMO_MS = 24 * HORA;
+const DESISTIR_DE_CONFERIR_MS = 72 * HORA;
 
 // ------------------------------------------------------------- config ----
 
@@ -47,8 +55,10 @@ export function statusInicialGoogleAds(gclid: string | null, valor: number): Sta
 // ----------------------------------------------------------- reivindicar --
 
 type Item = Pick<IConversaoDoacao, "paymentId" | "valor" | "gclid" | "aprovadoEm" | "googleAds"> & { _id: unknown };
+/** "retratacao" = zerar o valor de uma doação estornada (a API não remove conversões). */
 type Tipo = "envio" | "retratacao";
 const STATUS_DO_TIPO: Record<Tipo, StatusGoogleAds> = { envio: "PENDENTE", retratacao: "RETRATACAO_PENDENTE" };
+const PROJECAO = { paymentId: 1, valor: 1, gclid: 1, aprovadoEm: 1, googleAds: 1 } as const;
 
 /**
  * Trava atômica: só pega o item quem conseguir gravar travadoAte. Webhook,
@@ -69,7 +79,7 @@ async function reivindicar(tipo: Tipo, limite: number, paymentId?: string, jaVis
                 "googleAds.travadoAte": { $not: { $gt: agora } },
             },
             { $set: { "googleAds.travadoAte": new Date(agora.getTime() + TRAVA_MS) } },
-            { returnDocument: "after", sort: { "googleAds.proximaTentativa": 1, _id: 1 }, projection: { paymentId: 1, valor: 1, gclid: 1, aprovadoEm: 1, googleAds: 1 } },
+            { returnDocument: "after", sort: { "googleAds.proximaTentativa": 1, _id: 1 }, projection: PROJECAO },
         ).lean<Item>();
         if (!item) break;
         itens.push(item);
@@ -81,32 +91,69 @@ async function reivindicar(tipo: Tipo, limite: number, paymentId?: string, jaVis
 
 interface Contagem {
     enviados: number;
+    /** Estornos com o valor zerado no Google. */
     retratados: number;
     adiados: number;
     descartados: number;
+    /** Resultado dos envios anteriores, consultado no Google. */
+    confirmados: number;
+    recusados: number;
+    aguardando: number;
 }
-const contagemVazia = (): Contagem => ({ enviados: 0, retratados: 0, adiados: 0, descartados: 0 });
+const contagemVazia = (): Contagem => ({
+    enviados: 0, retratados: 0, adiados: 0, descartados: 0, confirmados: 0, recusados: 0, aguardando: 0,
+});
 
-async function aplicar(item: Item, tipo: Tipo, resultado: Resultado, contagem: Contagem) {
-    const statusAntes = STATUS_DO_TIPO[tipo];
-    const filtro = { _id: item._id, "googleAds.status": statusAntes };
-    const agora = new Date();
+const daqui = (ms: number) => new Date(Date.now() + ms);
+const esperaDaTentativa = (tentativas: number) => (ESPERAS_MIN[tentativas - 1] ?? ESPERAS_MIN.at(-1)!) * MINUTO;
+const LIMPAR_FILA = { "googleAds.travadoAte": 1, "googleAds.proximaTentativa": 1 } as const;
+const LIMPAR_CONFERENCIA = { "googleAds.requestId": 1, "googleAds.confirmacao": 1, "googleAds.conferirEm": 1 } as const;
+
+/**
+ * Como fica o item quando não há mais o que tentar. Um estorno que não pôde ser
+ * ajustado volta a ENVIADO: a conversão continua no Google com o valor cheio.
+ */
+const desistencia = (tipo: Tipo, codigo: string) =>
+    tipo === "envio"
+        ? { "googleAds.status": "DESCARTADO" as const, "googleAds.ultimoErro": codigo }
+        : { "googleAds.status": "ENVIADO" as const, "googleAds.ultimoErro": `AJUSTE_${codigo}` };
+
+async function aplicar(item: Item, tipo: Tipo, resultado: ResultadoEnvio, contagem: Contagem) {
+    const filtro = { _id: item._id, "googleAds.status": STATUS_DO_TIPO[tipo] };
     const tentativas = (item.googleAds?.tentativas ?? 0) + 1;
 
     if (resultado.tipo === "ok") {
-        const status = tipo === "envio" ? "ENVIADO" : "RETRATADO";
+        const aceito = {
+            "googleAds.enviadoEm": new Date(),
+            ...(resultado.requestId
+                ? {
+                      "googleAds.requestId": resultado.requestId,
+                      "googleAds.confirmacao": "AGUARDANDO" as const,
+                      "googleAds.conferirEm": daqui(CONFERIR_APOS_MS),
+                  }
+                : { "googleAds.confirmacao": "SEM_RESPOSTA" as const }),
+        };
         const r = await ConversaoDoacao.updateOne(filtro, {
-            $set: { "googleAds.status": status, "googleAds.enviadoEm": agora, "googleAds.tentativas": tentativas },
-            $unset: { "googleAds.travadoAte": 1, "googleAds.proximaTentativa": 1, "googleAds.ultimoErro": 1 },
+            $set: {
+                ...aceito,
+                "googleAds.status": tipo === "envio" ? ("ENVIADO" as const) : ("RETRATADO" as const),
+                "googleAds.tentativas": tentativas,
+            },
+            $unset: { ...LIMPAR_FILA, "googleAds.ultimoErro": 1 },
         });
         if (r.matchedCount === 0 && tipo === "envio") {
             // Estornado enquanto o envio estava em andamento: a conversão chegou
-            // ao Google, então agora precisa ser retirada.
+            // ao Google, então o valor precisa ser zerado depois de processada.
             await ConversaoDoacao.updateOne(
                 { _id: item._id, "googleAds.status": "DESCARTADO", "googleAds.ultimoErro": "ESTORNADO_ANTES_DO_ENVIO" },
                 {
-                    $set: { "googleAds.status": "RETRATACAO_PENDENTE", "googleAds.tentativas": 0, "googleAds.enviadoEm": agora },
-                    $unset: { "googleAds.travadoAte": 1, "googleAds.proximaTentativa": 1, "googleAds.ultimoErro": 1 },
+                    $set: {
+                        ...aceito,
+                        "googleAds.status": "RETRATACAO_PENDENTE" as const,
+                        "googleAds.tentativas": 0,
+                        "googleAds.proximaTentativa": daqui(PROCESSAMENTO_MAXIMO_MS),
+                    },
+                    $unset: { "googleAds.travadoAte": 1, "googleAds.ultimoErro": 1 },
                 },
             );
         }
@@ -117,32 +164,29 @@ async function aplicar(item: Item, tipo: Tipo, resultado: Resultado, contagem: C
 
     if (resultado.tipo === "configuracao") {
         await ConversaoDoacao.updateOne(filtro, {
-            $set: { "googleAds.proximaTentativa": new Date(agora.getTime() + ESPERA_CONFIGURACAO_MS), "googleAds.ultimoErro": resultado.codigo },
+            $set: { "googleAds.proximaTentativa": daqui(ESPERA_CONFIGURACAO_MS), "googleAds.ultimoErro": resultado.codigo },
             $unset: { "googleAds.travadoAte": 1 },
         });
         contagem.adiados++;
         return;
     }
 
-    const desistir = resultado.tipo === "permanente" || tentativas >= MAX_TENTATIVAS_GOOGLE_ADS;
-    if (desistir) {
+    if (resultado.tipo === "permanente" || tentativas >= MAX_TENTATIVAS_GOOGLE_ADS) {
         await ConversaoDoacao.updateOne(filtro, {
             $set: {
-                "googleAds.status": "DESCARTADO",
+                ...desistencia(tipo, resultado.tipo === "permanente" ? resultado.codigo : "MAX_TENTATIVAS"),
                 "googleAds.tentativas": tentativas,
-                "googleAds.ultimoErro": resultado.tipo === "permanente" ? resultado.codigo : "MAX_TENTATIVAS",
             },
-            $unset: { "googleAds.travadoAte": 1, "googleAds.proximaTentativa": 1 },
+            $unset: LIMPAR_FILA,
         });
         contagem.descartados++;
         return;
     }
 
-    const esperaMin = ESPERAS_MIN[tentativas - 1] ?? ESPERAS_MIN.at(-1)!;
     await ConversaoDoacao.updateOne(filtro, {
         $set: {
             "googleAds.tentativas": tentativas,
-            "googleAds.proximaTentativa": new Date(agora.getTime() + esperaMin * MINUTO),
+            "googleAds.proximaTentativa": daqui(esperaDaTentativa(tentativas)),
             "googleAds.ultimoErro": resultado.codigo,
         },
         $unset: { "googleAds.travadoAte": 1 },
@@ -150,53 +194,114 @@ async function aplicar(item: Item, tipo: Tipo, resultado: Resultado, contagem: C
     contagem.adiados++;
 }
 
-async function soltar(itens: Item[]) {
-    if (itens.length) await ConversaoDoacao.updateMany({ _id: { $in: itens.map((i) => i._id) } }, { $unset: { "googleAds.travadoAte": 1 } });
+async function enviarItem(config: ConfigGoogleAds, tipo: Tipo, item: Item): Promise<ResultadoEnvio> {
+    // gclid já expurgado ou data ausente (registro antigo): não há o que enviar.
+    if (!item.gclid || !item.aprovadoEm) return { tipo: "permanente", codigo: "SEM_GCLID_OU_DATA" };
+    return enviarConversao(
+        config,
+        {
+            gclid: item.gclid,
+            valor: tipo === "envio" ? item.valor : 0,
+            aprovadoEm: item.aprovadoEm,
+            transactionId: item.paymentId,
+        },
+        { somenteValidar: somenteValidar() },
+    );
 }
 
+/** Envia ao mesmo tempo os itens já reivindicados (no máximo EM_PARALELO). */
 async function processarItens(config: ConfigGoogleAds, tipo: Tipo, itens: Item[], contagem: Contagem) {
     if (!itens.length) return;
-    const validar = somenteValidar();
+    const resultados = await Promise.all(itens.map(async (item) => ({ item, resultado: await enviarItem(config, tipo, item) })));
+    const erros = resultados.flatMap(({ resultado }) => (resultado.tipo === "ok" ? [] : [resultado.codigo]));
 
-    // gclid já expurgado ou data ausente (registro antigo): não há o que enviar.
-    const enviaveis: Item[] = [];
-    for (const item of itens) {
-        if (tipo === "envio" && (!item.gclid || !item.aprovadoEm)) {
-            await aplicar(item, tipo, { tipo: "permanente", codigo: "SEM_GCLID_OU_DATA" }, contagem);
-        } else {
-            enviaveis.push(item);
-        }
+    if (somenteValidar()) {
+        // Só validação: nada muda de status; os erros aparecem no log, por código.
+        console.info("[google ads] validação", { tipo, itens: itens.length, erros });
+        await ConversaoDoacao.updateMany({ _id: { $in: itens.map((i) => i._id) } }, { $unset: { "googleAds.travadoAte": 1 } });
+        return;
     }
 
-    for (let i = 0; i < enviaveis.length; i += TAMANHO_LOTE) {
-        const lote = enviaveis.slice(i, i + TAMANHO_LOTE);
-        let resultados: Resultado[];
-        try {
-            resultados =
-                tipo === "envio"
-                    ? await enviarConversoes(
-                          config,
-                          lote.map((item) => ({ gclid: item.gclid!, valor: item.valor, aprovadoEm: item.aprovadoEm!, orderId: item.paymentId })),
-                          { somenteValidar: validar },
-                      )
-                    : await retratarConversoes(config, lote.map((item) => ({ orderId: item.paymentId })), { somenteValidar: validar });
-        } catch (err) {
-            const erro = err instanceof ErroGoogleAds ? err : new ErroGoogleAds("temporario", "FALHA_INESPERADA");
-            console.warn("[google ads] falha na chamada", { tipo, codigo: erro.codigo, itens: lote.length });
-            resultados = lote.map(() => ({ tipo: erro.tipo, codigo: erro.codigo }));
-        }
+    if (erros.length) console.warn("[google ads] falha no envio", { tipo, itens: itens.length, erros });
+    for (const { item, resultado } of resultados) await aplicar(item, tipo, resultado, contagem);
+}
 
-        if (validar) {
-            // Só validação: nada muda de status; os erros aparecem no log, por código.
-            const erros = resultados.flatMap((r) => (r.tipo === "ok" ? [] : [r.codigo]));
-            console.info("[google ads] validação", { tipo, itens: lote.length, erros });
-            await soltar(lote);
-            continue;
-        }
+// ------------------------------------------------------------ conferir ----
 
-        for (const [indice, item] of lote.entries()) {
-            await aplicar(item, tipo, resultados[indice] ?? { tipo: "temporario", codigo: "SEM_RESULTADO" }, contagem);
-        }
+/** Guarda o resultado que o Google deu a um envio já aceito. */
+async function aplicarConsulta(item: Item, resultado: ResultadoConsulta, contagem: Contagem) {
+    const { status, enviadoEm, tentativas = 0 } = item.googleAds;
+    // requestId e status no filtro: não aplica o resultado a um envio mais novo
+    // nem a uma doação estornada durante a consulta.
+    const filtro = { _id: item._id, "googleAds.requestId": item.googleAds.requestId ?? "", "googleAds.status": status };
+
+    if (resultado.tipo === "ok") {
+        await ConversaoDoacao.updateOne(filtro, {
+            $set: { "googleAds.confirmacao": "CONFIRMADO" as const },
+            $unset: {
+                "googleAds.conferirEm": 1,
+                // Estornada à espera do processamento: já pode ser zerada.
+                ...(status === "RETRATACAO_PENDENTE" ? { "googleAds.proximaTentativa": 1 } : {}),
+            },
+        });
+        contagem.confirmados++;
+        return;
+    }
+
+    if (resultado.tipo === "processando") {
+        const desistir = Date.now() - (enviadoEm?.getTime() ?? 0) > DESISTIR_DE_CONFERIR_MS;
+        await ConversaoDoacao.updateOne(
+            filtro,
+            desistir
+                ? { $set: { "googleAds.confirmacao": "SEM_RESPOSTA" as const }, $unset: { "googleAds.conferirEm": 1 } }
+                : { $set: { "googleAds.conferirEm": daqui(HORA) } },
+        );
+        contagem.aguardando++;
+        return;
+    }
+
+    const tipo: Tipo = status === "RETRATADO" ? "retratacao" : "envio";
+    console.warn("[google ads] envio recusado no processamento", { tipo, codigo: resultado.codigo });
+    contagem.recusados++;
+
+    if (status === "RETRATACAO_PENDENTE") {
+        // A conversão original foi recusada: não há valor para zerar.
+        await ConversaoDoacao.updateOne(filtro, {
+            $set: desistencia("envio", resultado.codigo),
+            $unset: { ...LIMPAR_FILA, ...LIMPAR_CONFERENCIA },
+        });
+    } else if (resultado.tipo === "permanente" || tentativas >= MAX_TENTATIVAS_GOOGLE_ADS) {
+        await ConversaoDoacao.updateOne(filtro, {
+            $set: desistencia(tipo, resultado.tipo === "permanente" ? resultado.codigo : "MAX_TENTATIVAS"),
+            $unset: LIMPAR_CONFERENCIA,
+        });
+    } else {
+        await ConversaoDoacao.updateOne(filtro, {
+            $set: {
+                "googleAds.status": STATUS_DO_TIPO[tipo],
+                "googleAds.proximaTentativa": daqui(esperaDaTentativa(tentativas)),
+                "googleAds.ultimoErro": resultado.codigo,
+            },
+            $unset: LIMPAR_CONFERENCIA,
+        });
+    }
+}
+
+async function conferirEnvios(config: ConfigGoogleAds, limite: number, prazo: number, contagem: Contagem) {
+    const itens = await ConversaoDoacao.find(
+        { "googleAds.confirmacao": "AGUARDANDO", "googleAds.conferirEm": { $lte: new Date() } },
+        PROJECAO,
+    )
+        .sort({ "googleAds.conferirEm": 1 })
+        .limit(limite)
+        .lean<Item[]>();
+
+    for (let i = 0; i < itens.length && Date.now() < prazo; i += EM_PARALELO) {
+        await Promise.all(
+            itens
+                .slice(i, i + EM_PARALELO)
+                .map(async (item) => aplicarConsulta(item, await consultarEnvio(config, item.googleAds.requestId ?? ""), contagem)),
+        );
     }
 }
 
@@ -221,21 +326,44 @@ export async function tentarEnviarGoogleAds(paymentId: string): Promise<void> {
 }
 
 /**
- * Pagamento estornado ou contestado. Se a conversão já foi ao Google, ela é
- * retirada; se ainda não foi, deixa de ser enviada.
+ * Pagamento estornado ou contestado. Se a conversão já foi ao Google, o valor
+ * dela é zerado; se ainda não foi, deixa de ser enviada.
  */
 export async function marcarRetratacaoGoogleAds(paymentId: string): Promise<void> {
+    // Pode estar em processamento no Google (aceita há pouco, ou enviada sem
+    // resposta). Se o valor 0 fosse processado antes do envio original, o
+    // original voltaria a valer: espera a confirmação ou 24 h.
+    const { modifiedCount: esperando } = await ConversaoDoacao.updateOne(
+        {
+            paymentId,
+            $or: [
+                { "googleAds.status": "ENVIADO", "googleAds.confirmacao": "AGUARDANDO" },
+                { "googleAds.status": "PENDENTE", "googleAds.ultimoErro": { $in: SEM_RESPOSTA_DO_GOOGLE } },
+            ],
+        },
+        {
+            $set: {
+                "googleAds.status": "RETRATACAO_PENDENTE" as const,
+                "googleAds.tentativas": 0,
+                "googleAds.proximaTentativa": daqui(PROCESSAMENTO_MAXIMO_MS),
+            },
+            $unset: { "googleAds.ultimoErro": 1 },
+        },
+    );
+    if (esperando) return;
+
     await ConversaoDoacao.updateOne(
         { paymentId, "googleAds.status": "PENDENTE" },
         {
-            $set: { "googleAds.status": "DESCARTADO", "googleAds.ultimoErro": "ESTORNADO_ANTES_DO_ENVIO" },
+            $set: { "googleAds.status": "DESCARTADO" as const, "googleAds.ultimoErro": "ESTORNADO_ANTES_DO_ENVIO" },
             $unset: { "googleAds.proximaTentativa": 1 },
         },
     );
     const { modifiedCount } = await ConversaoDoacao.updateOne(
-        { paymentId, "googleAds.status": "ENVIADO" },
+        // Um ajuste que já falhou de vez não recomeça a cada notificação do MP.
+        { paymentId, "googleAds.status": "ENVIADO", "googleAds.ultimoErro": { $not: /^AJUSTE_/ } },
         {
-            $set: { "googleAds.status": "RETRATACAO_PENDENTE", "googleAds.tentativas": 0 },
+            $set: { "googleAds.status": "RETRATACAO_PENDENTE" as const, "googleAds.tentativas": 0 },
             $unset: { "googleAds.proximaTentativa": 1, "googleAds.ultimoErro": 1 },
         },
     );
@@ -249,23 +377,34 @@ export interface ResumoGoogleAds extends Contagem {
     gclidsExpurgados: number;
 }
 
-/** Cron e script: retratações primeiro, depois os envios pendentes. */
-export async function processarPendentesGoogleAds({ limite }: { limite: number }): Promise<ResumoGoogleAds> {
+/**
+ * Cron e script: confere os envios anteriores, zera os estornos e envia o que
+ * está pendente. Passado o tempo máximo, o resto fica para a próxima execução.
+ */
+export async function processarPendentesGoogleAds({
+    limite,
+    tempoMaximoMs = Infinity,
+}: {
+    limite: number;
+    tempoMaximoMs?: number;
+}): Promise<ResumoGoogleAds> {
+    const prazo = Date.now() + tempoMaximoMs;
     const contagem = contagemVazia();
     const config = googleAdsAtivo() ? lerConfigGoogleAds() : null;
     // Antes de enviar: o que passou da janela de 90 dias nem chega ao Google.
     await descartarForaDaJanela();
 
     if (config) {
+        await conferirEnvios(config, limite, prazo, contagem);
         for (const tipo of ["retratacao", "envio"] as const) {
-            // Reivindica lote a lote: a trava de cada item (2 min) cobre só o
-            // tempo do seu próprio lote, mesmo com um limite grande no script.
+            // Reivindica aos poucos: a trava de cada item (2 min) cobre só o
+            // tempo do seu próprio grupo, mesmo com um limite grande no script.
             const vistos: unknown[] = [];
-            while (vistos.length < limite) {
-                const lote = await reivindicar(tipo, Math.min(TAMANHO_LOTE, limite - vistos.length), undefined, vistos);
-                if (!lote.length) break;
-                vistos.push(...lote.map((item) => item._id));
-                await processarItens(config, tipo, lote, contagem);
+            while (vistos.length < limite && Date.now() < prazo) {
+                const grupo = await reivindicar(tipo, Math.min(EM_PARALELO, limite - vistos.length), undefined, vistos);
+                if (!grupo.length) break;
+                vistos.push(...grupo.map((item) => item._id));
+                await processarItens(config, tipo, grupo, contagem);
             }
         }
     } else if (googleAdsAtivo()) {
@@ -279,28 +418,41 @@ export async function processarPendentesGoogleAds({ limite }: { limite: number }
 }
 
 /**
- * Volta para a fila o que foi descartado só por esgotar as tentativas (ex.:
- * Google fora do ar por dias), se ainda tiver gclid e estiver na janela de 90 dias.
+ * Volta para a fila o que parou só por esgotar as tentativas (ex.: Google fora
+ * do ar por dias), se ainda tiver gclid e estiver na janela de 90 dias.
  */
 export async function reabrirDescartadosGoogleAds(): Promise<number> {
-    const { modifiedCount } = await ConversaoDoacao.updateMany(
-        {
-            "googleAds.status": "DESCARTADO",
-            "googleAds.ultimoErro": "MAX_TENTATIVAS",
-            gclid: { $exists: true },
-            createdAt: { $gte: new Date(Date.now() - 90 * 24 * 60 * MINUTO) },
-        },
-        { $set: { "googleAds.status": "PENDENTE", "googleAds.tentativas": 0 }, $unset: { "googleAds.ultimoErro": 1, "googleAds.proximaTentativa": 1 } },
-    );
-    return modifiedCount;
+    let total = 0;
+    for (const tipo of ["envio", "retratacao"] as const) {
+        const { modifiedCount } = await ConversaoDoacao.updateMany(
+            {
+                ...desistencia(tipo, "MAX_TENTATIVAS"),
+                gclid: { $exists: true },
+                createdAt: { $gte: daqui(-90 * 24 * HORA) },
+            },
+            {
+                $set: { "googleAds.status": STATUS_DO_TIPO[tipo], "googleAds.tentativas": 0 },
+                $unset: { "googleAds.ultimoErro": 1, "googleAds.proximaTentativa": 1 },
+            },
+        );
+        total += modifiedCount;
+    }
+    return total;
 }
 
-/** Quantas conversões há em cada status (para o script mostrar a fila). */
-export async function contarPorStatusGoogleAds(): Promise<Record<string, number>> {
+async function contarPor(campo: "status" | "confirmacao" | "ultimoErro"): Promise<Record<string, number>> {
     const grupos = await ConversaoDoacao.aggregate<{ _id: string; total: number }>([
-        { $group: { _id: "$googleAds.status", total: { $sum: 1 } } },
+        { $match: { [`googleAds.${campo}`]: { $type: "string" } } },
+        { $group: { _id: `$googleAds.${campo}`, total: { $sum: 1 } } },
+        { $sort: { total: -1 } },
+        { $limit: 20 },
     ]);
-    return Object.fromEntries(grupos.map((g) => [g._id ?? "SEM_STATUS", g.total]));
+    return Object.fromEntries(grupos.map((g) => [g._id, g.total]));
+}
+
+/** Retrato da fila para o script: contagens por status, confirmação e código de erro. */
+export async function resumirFilaGoogleAds() {
+    return { status: await contarPor("status"), confirmacao: await contarPor("confirmacao"), erros: await contarPor("ultimoErro") };
 }
 
 /**
@@ -309,9 +461,9 @@ export async function contarPorStatusGoogleAds(): Promise<Record<string, number>
  */
 async function descartarForaDaJanela() {
     await ConversaoDoacao.updateMany(
-        { "googleAds.status": "PENDENTE", createdAt: { $lt: new Date(Date.now() - 90 * 24 * 60 * MINUTO) } },
+        { "googleAds.status": "PENDENTE", createdAt: { $lt: daqui(-90 * 24 * HORA) } },
         {
-            $set: { "googleAds.status": "DESCARTADO", "googleAds.ultimoErro": "JANELA_EXPIRADA" },
+            $set: { "googleAds.status": "DESCARTADO" as const, "googleAds.ultimoErro": "JANELA_EXPIRADA" },
             $unset: { "googleAds.proximaTentativa": 1 },
         },
     );
@@ -319,13 +471,11 @@ async function descartarForaDaJanela() {
 
 /** Minimização (LGPD): o gclid só fica guardado enquanto pode ser útil. */
 export async function expurgarGclidsAntigos(): Promise<number> {
-    const DIA = 24 * 60 * MINUTO;
     await descartarForaDaJanela();
-    const limite = new Date(Date.now() - retencaoDias() * DIA);
     const { modifiedCount } = await ConversaoDoacao.updateMany(
         {
             gclid: { $exists: true },
-            createdAt: { $lt: limite },
+            createdAt: { $lt: daqui(-retencaoDias() * 24 * HORA) },
             "googleAds.status": { $in: ["NAO_APLICAVEL", "ENVIADO", "DESCARTADO", "RETRATADO"] },
         },
         { $unset: { gclid: 1 } },

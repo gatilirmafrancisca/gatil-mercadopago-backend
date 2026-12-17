@@ -175,7 +175,7 @@ export const processarNotificacaoPagamento = async (body: any): Promise<void> =>
             console.error("[conversao] falha ao reportar doação", data.id, err)
         );
 
-        // Doação estornada ou contestada: a conversão sai do Google Ads.
+        // Doação estornada ou contestada: o valor da conversão é zerado no Google Ads.
         if (pagamento.metadata?.tipo === "DOACAO" && ESTORNOS.has(String(pagamento.status))) {
             await marcarRetratacaoGoogleAds(String(pagamento.id)).catch((err) =>
                 console.error("[google ads] falha ao marcar retratação", data.id, err?.name ?? "Error")
