@@ -33,3 +33,19 @@ Funcionalidade: Recebimento de notificações do Mercado Pago
     Dado que existe um Pix aprovado "999005" da preferência antiga da rifa com a campanha "CAMPANHA_ESPECIFICA"
     Quando o backend recebe uma notificação de webhook para "999005" com assinatura válida
     Então deve existir um documento com paymentId "999005" e status "APROVADO"
+
+  Cenário: Notificação com o id numérico no corpo é aceita
+    Dado que existe na API do Mercado Pago o pagamento "870030" "approved" de 50, líquido 49.5, com metadata {"tipo": "DOACAO"}
+    Quando o backend recebe uma notificação de webhook para "870030" com o id numérico e assinatura válida
+    Então a resposta HTTP deve ser 200
+    E o painel deve ter recebido o pagamento "870030" com valor 49.5, status "APROVADO" e utmCampaign ""
+
+  Esquema do Cenário: Notificação com o id em formato inesperado é recusada sem erro interno
+    Quando o backend recebe uma notificação de webhook com o id <id>
+    Então a resposta HTTP deve ser 401
+
+    Exemplos:
+      | id                   |
+      | {"$gt": ""}          |
+      | ["870031"]           |
+      | true                 |

@@ -104,3 +104,23 @@ Then(
         assert.ok(doc, `esperava paymentId ${paymentId} com status ${status}`);
     }
 );
+When(
+    "o backend recebe uma notificação de webhook para {string} com o id numérico e assinatura válida",
+    async function (this: any, paymentId: string) {
+        const { xSignature, xRequestId } = assinarWebhook(paymentId);
+        this.lastResponse = await request(app)
+            .post(CAMINHO_WEBHOOK)
+            .set("x-signature", xSignature)
+            .set("x-request-id", xRequestId)
+            .send({ type: "payment", data: { id: Number(paymentId) } });
+    }
+);
+
+When("o backend recebe uma notificação de webhook com o id {}", async function (this: any, id: string) {
+    const { xSignature, xRequestId } = assinarWebhook("870031");
+    this.lastResponse = await request(app)
+        .post(CAMINHO_WEBHOOK)
+        .set("x-signature", xSignature)
+        .set("x-request-id", xRequestId)
+        .send({ type: "payment", data: { id: JSON.parse(id) } });
+});

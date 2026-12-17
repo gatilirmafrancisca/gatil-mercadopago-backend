@@ -28,6 +28,8 @@ Funcionalidade: Pix dentro do site (doação)
       | {"valor": 0, "email": "ana@email.com"}                           |
       | {"valor": "50", "email": "ana@email.com"}                        |
       | {"valor": 50, "email": "ana@email.com", "utmSource": "tiktok"}   |
+      | {"valor": 50, "email": "ana@email.com", "utmSource": 123}        |
+      | {"valor": 50, "email": "ana@email.com", "utmMedium": {"a": 1}}   |
 
   Esquema do Cenário: O status do Pix acompanha o Mercado Pago
     Dado que existe um Pix de doação "<id>" com status "<statusMP>" e detalhe "<detalhe>" na API do Mercado Pago
@@ -66,3 +68,26 @@ Funcionalidade: Pix dentro do site (doação)
       | GET /api/doacao/status/abc?ref=0f0f0f0f-0000-4000-8000-000000000000      |
       | GET /api/doacao/status/880001                                            |
       | GET /api/doacao/status/880001?ref=nao-e-uuid                             |
+
+  Cenário: Com aceite de marketing, o gclid do anúncio vai com o Pix
+    Quando eu envio "POST /api/doacao/criar-pix" com o corpo {"valor": 50, "email": "ana@email.com", "rastreio": {"consentimento": {"marketing": true}, "gclid": "Cj0KCQiA_teste-gclid_123"}}
+    Então a resposta HTTP deve ser 201
+    E o rastreio do pedido de Pix deve ter o gclid "Cj0KCQiA_teste-gclid_123"
+
+  Esquema do Cenário: Sem aceite de marketing ou com formato inválido, o gclid vai nulo
+    Quando eu envio "POST /api/doacao/criar-pix" com o corpo {"valor": 50, "email": "ana@email.com", "rastreio": <rastreio>}
+    Então a resposta HTTP deve ser 201
+    E o rastreio do pedido de Pix deve ter o gclid nulo
+
+    Exemplos:
+      | rastreio                                                                  |
+      | {"consentimento": {"marketing": false}, "gclid": "Cj0KCQiA_teste-gclid_123"}       |
+      | {"gclid": "Cj0KCQiA_teste-gclid_123"}                                              |
+      | {"consentimento": {"marketing": true}, "gclid": "curto"}                  |
+      | {"consentimento": {"marketing": true}, "gclid": "<script>x</script>1234"} |
+      | {"consentimento": {"marketing": true}, "gclid": ["Cj0KCQiA_teste-gclid_123"]}      |
+
+  Cenário: O gclid vai no metadata do pagamento Pix enviado ao Mercado Pago
+    Quando o pagamento Pix de 35.5 para "ana@email.com" é montado para o Mercado Pago com o gclid "Cj0KCQiA_teste-gclid_123" e aceite de marketing
+    Então o metadata deve ter o gclid "Cj0KCQiA_teste-gclid_123"
+    E o metadata deve ter tipo "DOACAO"

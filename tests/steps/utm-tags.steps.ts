@@ -5,6 +5,8 @@ import { app } from "../../api/app.js";
 import UtmTag from "../../api/models/UtmTag.js";
 import { UTM_TAGS_PADRAO, CAMPANHA_RIFA, type UtmCategoria } from "../../api/types/origem.types.js";
 import { mercadoPagoDoacaoClient } from "../../api/mercadoPago/criarPreferenciaDoacao.js";
+import { Preference } from "mercadopago";
+import { getPedidosPix } from "../support/mercadoPagoFake.js";
 import type { UtmMetadata } from "../../api/types/origem.types.js";
 
 // Simula o que o painel grava na coleção `utmtags` (é ele quem escreve).
@@ -63,4 +65,44 @@ Then("a mensagem deve conter {string}", function (this: any, trecho: string) {
 
 Then("a preferência de doação deve ter ido ao Mercado Pago com utmCampaign {string}", function (campanha: string) {
     assert.equal(origemPreferencia?.utmCampaign, campanha);
+});
+
+// Rota de verdade, com o SDK interceptado: guarda o corpo que iria ao
+// Mercado Pago (metadata incluído) em this.argsMP.
+When(
+    "o corpo da preferência de doação de {int} é montado a partir do pedido {}",
+    async function (this: any, valor: number, corpo: string) {
+        const original = Preference.prototype.create;
+        const world = this;
+        Preference.prototype.create = async function (args: any) {
+            world.argsMP = args;
+            return { id: "pref-teste", init_point: "https://mercadopago.com.br/checkout/fake-doacao" };
+        } as any;
+
+        try {
+            this.lastResponse = await request(app)
+                .post("/api/doacao/criar-pagamento")
+                .set("X-Forwarded-For", this.ipCenario)
+                .send({ valor, ...JSON.parse(corpo) });
+        } finally {
+            Preference.prototype.create = original;
+        }
+    }
+);
+
+Then("o metadata da preferência deve ter tipo {string} e utm_campaign nulo", function (this: any, tipo: string) {
+    assert.ok(this.argsMP, "a preferência não chegou ao Mercado Pago");
+    assert.equal(this.argsMP.body.metadata.tipo, tipo);
+    assert.equal(this.argsMP.body.metadata.utm_campaign, null);
+});
+
+Then("o metadata da preferência deve ter o gclid {string}", function (this: any, gclid: string) {
+    assert.ok(this.argsMP, "a preferência não chegou ao Mercado Pago");
+    assert.equal(this.argsMP.body.metadata.gclid, gclid);
+});
+
+Then("o pedido de Pix deve ter ido ao Mercado Pago sem utmCampaign", function () {
+    const pedidos = getPedidosPix();
+    assert.equal(pedidos.length, 1);
+    assert.equal(pedidos[0]!.origem.utmCampaign, null);
 });

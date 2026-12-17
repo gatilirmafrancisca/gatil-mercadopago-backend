@@ -4,7 +4,9 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 interface VerificarAssinaturaArgs {
   xSignature: string | undefined;
   xRequestId: string | undefined | null;
-  dataId: string | undefined;
+  // Vem do corpo (JSON) ou da query: pode chegar como número, ou como
+  // qualquer outra coisa num pedido forjado.
+  dataId: unknown;
   secret: string;
 }
 
@@ -14,7 +16,10 @@ export function verificarAssinaturaMP({
   dataId,
   secret,
 }: VerificarAssinaturaArgs): boolean {
-  if (!xSignature || !dataId) return false;
+  if (!xSignature) return false;
+  if (typeof dataId !== "string" && typeof dataId !== "number") return false;
+  const id = String(dataId);
+  if (!id) return false;
 
   const partes = Object.fromEntries(
     xSignature.split(",").map((par) => {
@@ -25,7 +30,7 @@ export function verificarAssinaturaMP({
   const { ts, v1 } = partes;
   if (!ts || !v1) return false;
 
-  const manifest = `id:${dataId.toLowerCase()};${
+  const manifest = `id:${id.toLowerCase()};${
     xRequestId ? `request-id:${xRequestId};` : ""
   }ts:${ts};`;
 

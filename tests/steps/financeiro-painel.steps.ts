@@ -2,6 +2,7 @@ import { Given, Then } from "@cucumber/cucumber";
 import assert from "node:assert/strict";
 import { registrarPagamentoFakeNaAPI } from "../support/mercadoPagoFake.js";
 import { getEnviosPainel } from "../support/painelFake.js";
+import ConversaoDoacao from "../../api/models/ConversaoDoacao.js";
 
 type Pagamento = Parameters<typeof registrarPagamentoFakeNaAPI>[0];
 const pagamentos = new Map<string, Pagamento>();
@@ -77,4 +78,35 @@ Then(
 
 Then("o painel deve ter recebido o pagamento {string} com a data {string}", function (paymentId: string, data: string) {
     assert.equal(ultimoEnvio(paymentId).dataConfirmacao, data);
+});
+
+Given("o pagamento {string} tem o external_reference igual ao rastreio_id", function (paymentId: string) {
+    const pagamento = pagamentos.get(paymentId)!;
+    // A conversão só é registrada se os dois baterem (conversao.service.ts).
+    // Sem Pixel/GA4 configurados, nada sai para o Meta nem para o Google.
+    delete process.env.META_PIXEL_ID;
+    delete process.env.META_CAPI_ACCESS_TOKEN;
+    delete process.env.GA4_MEASUREMENT_ID;
+    delete process.env.GA4_API_SECRET;
+    registrarPagamentoFakeNaAPI({ ...pagamento, external_reference: String(pagamento.metadata?.rastreio_id) });
+});
+
+Then("o envio do pagamento {string} ao painel deve ter o gclid {string}", function (paymentId: string, gclid: string) {
+    assert.equal(ultimoEnvio(paymentId).gclid, gclid);
+});
+
+Then("o envio do pagamento {string} ao painel não deve ter gclid", function (paymentId: string) {
+    assert.ok(!("gclid" in ultimoEnvio(paymentId)), "o campo gclid não deveria ir ao painel");
+});
+
+Then("a conversão da doação {string} deve ter o gclid {string}", async function (paymentId: string, gclid: string) {
+    const conversao = await ConversaoDoacao.findOne({ paymentId }).lean();
+    assert.ok(conversao, `faltou a conversão do pagamento ${paymentId}`);
+    assert.equal(conversao.gclid, gclid);
+});
+
+Then("a conversão da doação {string} deve existir sem gclid", async function (paymentId: string) {
+    const conversao = await ConversaoDoacao.findOne({ paymentId }).lean();
+    assert.ok(conversao, `faltou a conversão do pagamento ${paymentId}`);
+    assert.equal(conversao.gclid, undefined);
 });

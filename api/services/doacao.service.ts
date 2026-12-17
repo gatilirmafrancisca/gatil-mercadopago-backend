@@ -3,7 +3,7 @@ import { mercadoPagoPixClient, PIX_EXPIRACAO_MINUTOS } from "../mercadoPago/cria
 import { buscarPagamento } from "../mercadoPago/buscarPagamento.js";
 import { mapearStatusMP, sincronizarFinanceiroDoPagamento } from "./mercadoPago.service.js";
 import { registrarConversaoDoacao } from "./conversao.service.js";
-import type { UtmSource, UtmMetadata, UtmMedium, UtmCampaign, UtmCategoria } from "../types/origem.types.js";
+import { CAMPANHA_RIFA, type UtmSource, type UtmMetadata, type UtmMedium, type UtmCampaign, type UtmCategoria } from "../types/origem.types.js";
 import { obterTagsAtivas, tagAtiva } from "./utm.service.js";
 import type ResponseType from "../types/response.type.js";
 import { normalizarRastreio, type RastreioMetadata } from "../types/rastreio.types.js";
@@ -47,8 +47,11 @@ export async function validarParametros(utmSource: UtmSource | null, utmMedium: 
 
 export function normalizarParametros(origem: UtmMetadata): UtmMetadata  {
 
-    const normalizarUtm = (valor?: string | null): string | null => {
-        const normalizado = valor?.trim().toUpperCase();
+    const normalizarUtm = (valor?: unknown): string | null => {
+        if (valor === undefined || valor === null) return null;
+        // Vem do corpo JSON: número ou objeto viraria TypeError (500) no .trim().
+        if (typeof valor !== "string") throw new InvalidEnumError("Os campos de UTM devem ser texto.");
+        const normalizado = valor.trim().toUpperCase();
         return normalizado || null;
     };
 
@@ -61,6 +64,21 @@ export function normalizarParametros(origem: UtmMetadata): UtmMetadata  {
         utmMedium: utmMedium ?? null,
         utmCampaign: utmCampaign ?? null,
     };
+}
+
+
+/**
+ * A campanha da rifa não vale para doação: o painel e o webhook separam a
+ * rifa por ela. Um link /doar?utm_campaign=rifa_solidaria é válido para o
+ * site, então a doação segue, só que sem campanha. Usar SÓ nos fluxos de
+ * doação: validarParametros também serve à rifa.
+ */
+function semCampanhaDaRifa(utmCampaign: string | null | undefined): string | null {
+    if (utmCampaign === CAMPANHA_RIFA) {
+        console.warn(`[doacao] utmCampaign ${CAMPANHA_RIFA} ignorado em doação`);
+        return null;
+    }
+    return utmCampaign ?? null;
 }
 
 
@@ -81,7 +99,8 @@ export const criarPreferenciaDoacao = async (
             throw new MissingParamsError(`O campo 'origem' deve ser um objeto válido.`);
         }
 
-        const { utmSource, utmMedium, utmCampaign } = normalizarParametros(origem);
+        const { utmSource, utmMedium, utmCampaign: campanhaInformada } = normalizarParametros(origem);
+        const utmCampaign = semCampanhaDaRifa(campanhaInformada);
 
         await validarParametros(utmSource as UtmSource | null, utmMedium as UtmMedium | null, utmCampaign as UtmCampaign | null);
 
@@ -269,7 +288,8 @@ export const criarPix = async ({
 
         const emailNormalizado = validarEmailPix(email);
 
-        const origemNormalizada = normalizarParametros(origem);
+        const normalizada = normalizarParametros(origem);
+        const origemNormalizada: UtmMetadata = { ...normalizada, utmCampaign: semCampanhaDaRifa(normalizada.utmCampaign) };
         const { utmSource, utmMedium, utmCampaign } = origemNormalizada;
         await validarParametros(utmSource as UtmSource | null, utmMedium as UtmMedium | null, utmCampaign as UtmCampaign | null);
 

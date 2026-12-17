@@ -11,6 +11,7 @@
     { "src": "/(.*)", "dest": "api/index.ts" }
   ],
   "crons": [
-    { "path": "/api/rifa/tarefas-diarias", "schedule": "0 12 * * *" }
+    { "path": "/api/rifa/tarefas-diarias", "schedule": "0 12 * * *" },
+    { "path": "/api/conversoes/google-ads/processar", "schedule": "0 13 * * *" }
   ]
 }
