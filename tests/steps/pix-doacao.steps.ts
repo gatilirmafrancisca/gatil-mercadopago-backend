@@ -79,6 +79,43 @@ When(
     }
 );
 
+When(
+    "o pagamento Pix de {float} para {string} é montado para o Mercado Pago com o gclid {string} e aceite de marketing",
+    async function (this: any, valor: number, email: string, gclid: string) {
+        const original = Payment.prototype.create;
+        Payment.prototype.create = async function (args: any) {
+            return args;
+        } as any;
+
+        try {
+            this.argsMP = await criarPixReal({
+                valor,
+                email,
+                origem: { utmSource: null, utmMedium: null, utmCampaign: null },
+                rastreio: normalizarRastreio({ consentimento: { marketing: true }, gclid }, undefined, undefined),
+            });
+        } finally {
+            Payment.prototype.create = original;
+        }
+    }
+);
+
+Then("o metadata deve ter o gclid {string}", function (this: any, gclid: string) {
+    assert.equal(this.argsMP.body.metadata.gclid, gclid);
+});
+
+Then("o rastreio do pedido de Pix deve ter o gclid {string}", function (gclid: string) {
+    const pedidos = getPedidosPix();
+    assert.equal(pedidos.length, 1);
+    assert.equal(pedidos[0]!.rastreio.gclid, gclid);
+});
+
+Then("o rastreio do pedido de Pix deve ter o gclid nulo", function () {
+    const pedidos = getPedidosPix();
+    assert.equal(pedidos.length, 1);
+    assert.equal(pedidos[0]!.rastreio.gclid, null);
+});
+
 Then(
     "o corpo enviado deve ter payment_method_id {string} e o e-mail {string}",
     function (this: any, metodo: string, email: string) {

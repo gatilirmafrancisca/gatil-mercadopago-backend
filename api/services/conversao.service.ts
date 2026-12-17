@@ -1,9 +1,11 @@
-// Reporta a doação aprovada ao Meta (Conversions API) e ao GA4 (Measurement
-// Protocol). O Pixel não roda no checkout do Mercado Pago, então a conversão
+// Reporta a doação aprovada ao Meta (Conversions API), ao GA4 (Measurement
+// Protocol) e, se houver gclid, ao Google Ads (googleAdsConversao.service.ts). O Pixel não roda no checkout do Mercado Pago, então a conversão
 // sai daqui, do webhook, usando os identificadores que o navegador mandou ao
 // criar a preferência (ver criarPreferenciaDoacao.ts).
 import { createHash } from "node:crypto";
 import ConversaoDoacao from "../models/ConversaoDoacao.js";
+import { gclidDoMetadata } from "../types/rastreio.types.js";
+import { statusInicialGoogleAds, tentarEnviarGoogleAds } from "./googleAdsConversao.service.js";
 import type { buscarPagamento } from "../mercadoPago/buscarPagamento.js";
 
 type Pagamento = Awaited<ReturnType<typeof buscarPagamento>>;
@@ -140,9 +142,21 @@ export async function registrarConversaoDoacao(pagamento: Pagamento): Promise<vo
     const doacao = validarDoacao(pagamento);
     if (!doacao) return;
 
+    // Mesma regra do envio ao painel (gclidDoPagamento): doação, aceite de
+    // marketing e formato válido.
+    const gclid = gclidDoMetadata(pagamento.metadata);
+    const aprovadoEm = pagamento.date_approved ? new Date(pagamento.date_approved) : new Date();
+
     // Reserva o pagamento antes de enviar; se outra notificação já reservou, sai.
     try {
-        await ConversaoDoacao.create({ paymentId: doacao.paymentId, rastreioId: doacao.rastreioId, valor: doacao.valor });
+        await ConversaoDoacao.create({
+            paymentId: doacao.paymentId,
+            rastreioId: doacao.rastreioId,
+            valor: doacao.valor,
+            aprovadoEm: Number.isNaN(aprovadoEm.getTime()) ? new Date() : aprovadoEm,
+            ...(gclid ? { gclid } : {}),
+            googleAds: { status: statusInicialGoogleAds(gclid, doacao.valor), tentativas: 0 },
+        });
     } catch (err: any) {
         if (err?.code === 11000) return;
         throw err;
@@ -158,4 +172,9 @@ export async function registrarConversaoDoacao(pagamento: Pagamento): Promise<vo
         await ConversaoDoacao.deleteOne({ paymentId: doacao.paymentId });
         throw err;
     }
+
+    // Google Ads (conversão offline pelo gclid): fica fora do try acima, para
+    // uma falha no Google nunca apagar a reserva nem reenviar ao Meta/GA4.
+    // Nunca lança erro; o que falhar o cron reenvia.
+    await tentarEnviarGoogleAds(doacao.paymentId);
 }

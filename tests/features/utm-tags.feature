@@ -55,3 +55,20 @@ Funcionalidade: Tags de UTM vêm do banco (gerenciadas no painel)
     Dado que a leitura das tags de UTM falha
     Quando eu crio a preferência de doação de 30 com o corpo {"utmSource": "instagram", "utmMedium": "organico"}
     Então a resposta HTTP deve ser 200
+
+  Cenário: Doação com cartão vinda de um link com a campanha da rifa segue sem campanha
+    Dado que o painel cadastrou as tags de UTM padrão
+    Quando o corpo da preferência de doação de 30 é montado a partir do pedido {"utmSource": "instagram", "utmCampaign": "rifa_solidaria"}
+    Então a resposta HTTP deve ser 200
+    E o metadata da preferência deve ter tipo "DOACAO" e utm_campaign nulo
+
+  Cenário: Doação com Pix vinda de um link com a campanha da rifa segue sem campanha
+    Dado que o painel cadastrou as tags de UTM padrão
+    Quando eu envio "POST /api/doacao/criar-pix" com o corpo {"valor": 50, "email": "ana@email.com", "utmCampaign": "RIFA_SOLIDARIA"}
+    Então a resposta HTTP deve ser 201
+    E o pedido de Pix deve ter ido ao Mercado Pago sem utmCampaign
+
+  Cenário: Doação com cartão leva o gclid ao metadata quando há aceite de marketing
+    Quando o corpo da preferência de doação de 30 é montado a partir do pedido {"rastreio": {"consentimento": {"marketing": true}, "gclid": "Cj0KCQiA_teste-gclid_123"}}
+    Então a resposta HTTP deve ser 200
+    E o metadata da preferência deve ter o gclid "Cj0KCQiA_teste-gclid_123"

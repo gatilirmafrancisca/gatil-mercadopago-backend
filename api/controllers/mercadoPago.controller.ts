@@ -24,7 +24,8 @@ export const WebhookController = async (req: Request, res: Response) => {
         await processarNotificacaoPagamento(req.body);
         return res.status(200).end();
     } catch (error) {
-        console.error("[webhook mercadopago] erro não tratado", error);
+        // Sem o objeto do erro: ele pode carregar dados de quem pagou.
+        console.error("[webhook mercadopago] erro não tratado", error instanceof Error ? error.name : typeof error);
         return res.status(500).json({ message: "Falha ao processar webhook." });
     }
 };
