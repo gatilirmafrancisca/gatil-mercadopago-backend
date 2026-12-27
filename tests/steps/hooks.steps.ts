@@ -73,6 +73,8 @@ Before(async function (this: any) {
     delete process.env.TURNSTILE_SECRET;
     delete process.env.TURNSTILE_OBRIGATORIO;
     delete process.env.RIFA_FLUXO_LEGADO;
+    // Vendas abertas nos cenários de compra; vendas-encerradas.feature fecha.
+    process.env.RIFA_VENDAS_ABERTAS = "true";
     turnstileClient.verificar = async (token) => ({ success: token === "token-humano" });
 });
 
