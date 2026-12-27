@@ -16,6 +16,7 @@
     "recuperar:rifa": "tsx scripts/recuperarPagamentosRifa.ts",
     "reconciliar:rifa": "tsx scripts/reconciliarPendentesRifa.ts",
     "diagnosticar:rifa": "tsx scripts/diagnosticarRifa.ts",
+    "contar:compradores": "tsx scripts/contarCompradores.ts",
     "conversoes:google-ads": "tsx scripts/conversoesGoogleAds.ts",
     "test:bdd": "tsx node_modules/@cucumber/cucumber/bin/cucumber-js"
   },
